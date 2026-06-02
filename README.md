@@ -1,4 +1,4 @@
-# QuestPhantom GUI
+# <img src="https://i.imgur.com/PF8Tq4C.png" width="50" alt="QuestPhantom">  QuestPhantomGUI
 
 QuestPhantom GUI is a Windows desktop version of QuestPhantom with a simple interface for browsing active Discord quests, filtering supported rewards, and building local spoofing executables for game/activity quests.
 
