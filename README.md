@@ -86,3 +86,20 @@ https://github.com/SimpliAj/QuestPhantom
 > Use this script at your own risk.
 > 
 ---
+
+
+
+## 🎥 Video Demonstration
+
+<details>
+<summary><strong>Watch Demo Video</strong></summary>
+
+<br>
+
+<a href="https://www.youtube.com/watch?v=NtXxS3QWJfs">
+  <img src="https://img.youtube.com/vi/NtXxS3QWJfs/maxresdefault.jpg" alt="QuestPhantomGUI Demo" width="800">
+</a>
+
+<br>
+
+Click the thumbnail above to watch the full video on YouTube.
