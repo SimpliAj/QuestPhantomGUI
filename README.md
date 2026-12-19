@@ -10,7 +10,7 @@ https://github.com/SimpliAj/QuestPhantom
 
 - Shows active supported Discord quests in a desktop UI.
 - Filters quests by reward type:
-  - All Questss
+  - All Quests
   - Orbs Only
   - Decoration Only
   - Game Items Only

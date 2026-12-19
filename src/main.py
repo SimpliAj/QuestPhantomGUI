@@ -42,30 +42,42 @@ def install_dependencies():
 install_dependencies()
 
 # ===================== API =====================
-API_URL = "https://api.discordquest.com/api/quests"
+# Primary source first; the GitHub mirror fills in quests the API is missing (or all of them if the API is down/frozen).
+QUEST_SOURCES = [
+    "https://api.discordquest.com/api/quests",
+    "https://raw.githubusercontent.com/aamiaa/discord-api-diff/refs/heads/main/quests.json",
+]
+
+def _fetch_source(url):
+    try:
+        response = requests.get(url, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
 
 def get_active_quests():
-    try:
-        response = requests.get(API_URL, timeout=15)
-        response.raise_for_status()
-        quests = response.json()
-        now = datetime.now(timezone.utc)
-        active = []
-        for q in quests:
-            config = q.get("config", q)
-            starts = config.get("starts_at") or q.get("starts_at")
-            expires = config.get("expires_at") or q.get("expires_at")
-            if starts and expires:
-                try:
-                    s = datetime.fromisoformat(starts.replace("Z", "+00:00"))
-                    e = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-                    if s <= now <= e:
-                        active.append(q)
-                except:
-                    continue
-        return active
-    except:
-        return []
+    merged = {}
+    for url in QUEST_SOURCES:
+        for q in _fetch_source(url):
+            if isinstance(q, dict) and q.get("id") and str(q["id"]) not in merged:
+                merged[str(q["id"])] = q
+    now = datetime.now(timezone.utc)
+    active = []
+    for q in merged.values():
+        config = q.get("config", q)
+        starts = config.get("starts_at") or q.get("starts_at")
+        expires = config.get("expires_at") or q.get("expires_at")
+        if starts and expires:
+            try:
+                s = datetime.fromisoformat(starts.replace("Z", "+00:00"))
+                e = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+                if s <= now <= e:
+                    active.append(q)
+            except ValueError:
+                continue
+    return active
 
 def extract_quest_info(quest):
     config = quest.get("config", quest)
@@ -112,7 +124,7 @@ def extract_quest_info(quest):
         quest_support = "video"
     elif task_keys_upper & PHONE_TASKS or any("MOBILE" in k or "PHONE" in k for k in task_keys_upper):
         quest_support = "phone"
-    elif not task_keys or (task_keys_upper & SUPPORTED_TASKS):
+    elif task_keys_upper & SUPPORTED_TASKS:
         quest_support = "supported"
     else:
         quest_support = "unknown"
@@ -908,7 +920,7 @@ class QuestSpooferApp(ctk.CTk):
         self.active_filter = "all"
         self._filter_btns = {}
         filters = [
-            ("all", "All Questss"),
+            ("all", "All Quests"),
             ("orbs", "Orbs Only"),
             ("decoration", "Decoration Only"),
             ("game_item", "Game Items Only"),
@@ -1231,8 +1243,8 @@ class QuestSpooferApp(ctk.CTk):
                 info.get("quest_name", ""),
                 info.get("reward_name", ""),
             ]).lower()
-            hero = info.get("hero_asset") or ""
-            key = (info["app_id"], hero) if info["app_id"] != "No ID" else info["quest_id"]
+            # Language/region variants of one quest share app, reward and target but not the hero image path.
+            key = (info["app_id"], info["reward_name"], info["target_seconds"]) if info["app_id"] != "No ID" else info["quest_id"]
             if key not in seen:
                 seen.add(key)
                 unique.append(info)
