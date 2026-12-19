@@ -408,7 +408,8 @@ def _write_steam_manifest(steam_dir, steam_appid, game_name):
 
 # ===================== SPOOFER =====================
 def create_spoofer_exe(app_id, app_name, quest_id, target_seconds, primary_color,
-                       secondary_color, quest_name, hero_asset=None, progress_callback=None):
+                       secondary_color, quest_name, hero_asset=None, progress_callback=None,
+                       game_tile=None, reward_name=None):
     safe_name = "".join(c if c.isalnum() else "_" for c in app_name)[:50]
     py_file = f"Quest_{safe_name}.py"
 
@@ -439,151 +440,37 @@ def create_spoofer_exe(app_id, app_name, quest_id, target_seconds, primary_color
     exe_path = os.path.join(exe_dir, f"{exe_name}.exe")
     dist_exe = os.path.join("dist", f"{exe_name}.exe")
 
-    code = f'''# -*- coding: utf-8 -*-
-import sys
-import time
-import customtkinter as ctk
-from pypresence import Presence
-import threading
-import requests
-from PIL import Image, ImageOps
-from io import BytesIO
+    tile_url = cdn_url(game_tile, quest_id)
+    hero_url = cdn_url(hero_asset, quest_id)
+    config = "\n".join(f"{k} = {v!r}" for k, v in (
+        ("APPLICATION_ID", str(app_id)), ("GAME_NAME", app_name), ("QUEST_NAME", quest_name),
+        ("REWARD_NAME", reward_name or ""), ("TARGET_SECONDS", int(target_seconds or 0)),
+        ("TILE_URL", tile_url), ("HERO_URL", hero_url)))
+    code = ACTIVITY_TEMPLATE.replace("__CONFIG__", config)
 
-APPLICATION_ID = "{app_id}"
-GAME_NAME = "{app_name}"
-QUEST_NAME = "{quest_name}"
-QUEST_ID = "{quest_id}"
-TARGET_SECONDS = {target_seconds}
-PRIMARY_COLOR = "{primary_color}"
-HERO_ASSET = "{hero_asset or ''}"
-
-def _initial_elapsed():
-    try:
-        if "--initial-elapsed" in sys.argv:
-            idx = sys.argv.index("--initial-elapsed")
-            return max(0, int(float(sys.argv[idx + 1])))
-    except Exception:
-        pass
-    return 0
-
-def _fit_hero_image(image, size, zoom=1.45):
-    crop_size = (
-        max(1, int(size[0] / zoom)),
-        max(1, int(size[1] / zoom)),
-    )
-    cropped = ImageOps.fit(image, crop_size, Image.LANCZOS, centering=(0.5, 0.5))
-    fitted = cropped.resize(size, Image.LANCZOS)
-    if fitted.mode in ("RGBA", "LA"):
-        background = Image.new("RGBA", fitted.size, "#20242f")
-        background.alpha_composite(fitted.convert("RGBA"))
-        return background.convert("RGB")
-    return fitted.convert("RGB")
-
-def _load_hero():
-    if not HERO_ASSET:
-        return None
-    if "/" in HERO_ASSET:
-        url = f"https://cdn.discordapp.com/{{HERO_ASSET}}"
-    else:
-        url = f"https://cdn.discordapp.com/quests/{{QUEST_ID}}/{{HERO_ASSET}}"
-    try:
-        r = requests.get(url, timeout=10)
-        r.raise_for_status()
-        img = _fit_hero_image(Image.open(BytesIO(r.content)), (380, 214))
-        return ctk.CTkImage(light_image=img, dark_image=img, size=(380, 214))
-    except Exception:
-        return None
-
-class ActivityWindow(ctk.CTk):
-    def __init__(self):
-        super().__init__()
-        self.title(f"{{GAME_NAME}} - Game Activity")
-        self.geometry("420x580")
-        ctk.set_appearance_mode("dark")
-        self.resizable(False, False)
-
-        self.hero_label = ctk.CTkLabel(self, text="", width=380, height=214,
-                                        fg_color="#20242f", corner_radius=0)
-        self.hero_label.pack(pady=(14, 6))
-
-        ctk.CTkLabel(self, text=GAME_NAME,
-                     font=ctk.CTkFont(size=22, weight="bold")).pack(pady=2)
-        ctk.CTkLabel(self, text=QUEST_NAME,
-                     text_color="gray", font=ctk.CTkFont(size=13)).pack()
-        ctk.CTkLabel(self, text="Activity is running",
-                     text_color="lightgreen").pack(pady=2)
-
-        self.timer_label = ctk.CTkLabel(
-            self, text="Discord: Connected | 00:00 / --:--",
-            font=ctk.CTkFont(size=14))
-        self.timer_label.pack(pady=10)
-
-        self.complete_label = ctk.CTkLabel(self, text="",
-                                            text_color="#89b4fa",
-                                            font=ctk.CTkFont(size=13))
-        self.complete_label.pack()
-
-        self.stop_btn = ctk.CTkButton(self, text="Stop Activity",
-                                       fg_color="red", command=self.destroy)
-        self.stop_btn.pack(pady=16)
-
-        self.initial_elapsed = _initial_elapsed()
-        self.start_time = time.time()
-        threading.Thread(target=self._load_hero_async, daemon=True).start()
-        threading.Thread(target=self._update_timer, daemon=True).start()
-
+    # Bake the artwork into the exe so the window and taskbar show it even offline.
+    asset_dir = os.path.abspath(f"{exe_name}_assets")
+    shutil.rmtree(asset_dir, ignore_errors=True)
+    os.makedirs(asset_dir, exist_ok=True)
+    asset_files = []
+    icon_file = None
+    for url, name in ((tile_url, "qp_tile.png"), (hero_url, "qp_hero.png")):
+        if not url:
+            continue
         try:
-            self.rpc = Presence(APPLICATION_ID)
-            self.rpc.connect()
-            threading.Thread(target=self._rpc_loop, daemon=True).start()
+            r = requests.get(url, timeout=15)
+            r.raise_for_status()
+            img = Image.open(BytesIO(r.content)).convert("RGBA")
         except Exception:
-            pass
-
-    def _load_hero_async(self):
-        img = _load_hero()
-        if img:
-            self.after(0, lambda: self.hero_label.configure(image=img))
-
-    def _update_timer(self):
-        if TARGET_SECONDS > 0:
-            tm, ts = divmod(TARGET_SECONDS, 60)
-            target_str = f"{{tm:02d}}:{{ts:02d}}"
-        else:
-            target_str = "--:--"
-        while True:
-            elapsed = self.initial_elapsed + int(time.time() - self.start_time)
-            if TARGET_SECONDS > 0 and elapsed >= TARGET_SECONDS:
-                self.after(0, self._show_complete)
-                break
-            em, es = divmod(elapsed, 60)
-            text = f"Discord: Connected | {{em:02d}}:{{es:02d}} / {{target_str}}"
-            self.after(0, lambda t=text: self.timer_label.configure(text=t))
-            time.sleep(1)
-
-    def _show_complete(self):
-        if TARGET_SECONDS > 0:
-            tm, ts = divmod(TARGET_SECONDS, 60)
-            self.timer_label.configure(
-                text=f"Discord: Connected | {{tm:02d}}:{{ts:02d}} / {{tm:02d}}:{{ts:02d}}")
-        self.complete_label.configure(
-            text="Quest complete. Redeem your reward in Discord.")
-        self.stop_btn.configure(text="Close")
-        self.after(3000, self.destroy)
-
-    def _rpc_loop(self):
-        start = int(time.time()) - self.initial_elapsed
-        while True:
-            try:
-                self.rpc.update(state="In Game", details="Playing",
-                                name=GAME_NAME, large_text=GAME_NAME, start=start)
-            except Exception:
-                pass
-            time.sleep(15)
-
-if __name__ == "__main__":
-    app = ActivityWindow()
-    app.mainloop()
-'''
+            continue
+        img.save(os.path.join(asset_dir, name))
+        asset_files.append(os.path.join(asset_dir, name))
+        if name == "qp_tile.png":
+            icon_file = os.path.join(asset_dir, "qp_icon.ico")
+            ImageOps.fit(img, (256, 256), Image.LANCZOS).save(
+                icon_file, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+            asset_files.append(icon_file)
+    asset_lines = "".join(f"datas.append((r'{f}', '.'))\n" for f in asset_files)
 
     with open(py_file, "w", encoding="utf-8") as f:
         f.write(code)
@@ -625,12 +512,13 @@ from PyInstaller.utils.hooks import collect_data_files
 datas = []
 datas += collect_data_files('customtkinter')
 {tcl_datas_lines}
+{asset_lines}
 a = Analysis(
     [r'{py_file}'],
     pathex=[],
     binaries=[],
     datas=datas,
-    hiddenimports=['PIL', 'PIL.Image', 'PIL.ImageOps', 'customtkinter', 'pypresence', 'requests', 'tkinter', '_tkinter'],
+    hiddenimports=['PIL', 'PIL.Image', 'PIL.ImageOps', 'PIL.ImageDraw', 'PIL.ImageTk', 'customtkinter', 'pypresence', 'requests', 'tkinter', '_tkinter'],
     hookspath=[],
     hooksconfig={{}},
     runtime_hooks=[],
@@ -646,6 +534,7 @@ exe = EXE(
     a.datas,
     [],
     name='{exe_name}',
+    icon={icon_file!r},
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -671,6 +560,7 @@ exe = EXE(
             capture_output=True, text=True, timeout=300,
             creationflags=subprocess.CREATE_NO_WINDOW
         )
+        shutil.rmtree(asset_dir, ignore_errors=True)
         with open(log_path, "w", encoding="utf-8") as lf:
             lf.write(result.stdout + "\n" + result.stderr)
 
@@ -694,6 +584,197 @@ exe = EXE(
         if progress_callback:
             progress_callback(f"Error: {e}")
         return None
+
+ACTIVITY_TEMPLATE = r'''# -*- coding: utf-8 -*-
+import ctypes
+import os
+import sys
+import threading
+import time
+from io import BytesIO
+
+import customtkinter as ctk
+import requests
+from PIL import Image, ImageDraw, ImageOps, ImageTk
+from pypresence import Presence
+
+__CONFIG__
+
+BG = "#0E1015"
+CARD = "#161922"
+BORDER = "#1F2430"
+TEXT = "#E6EAF2"
+DIM = "#A3ABBA"
+MUTED = "#8B93A3"
+ACCENT = "#6EE7B7"
+AMBER = "#FBBF24"
+RED = "#F87171"
+
+
+def bundled(name):
+    path = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), name)
+    return path if os.path.exists(path) else None
+
+
+def load_image(file_name, url):
+    path = bundled(file_name)
+    try:
+        if path:
+            return Image.open(path).convert("RGBA")
+        if url:
+            r = requests.get(url, timeout=10)
+            r.raise_for_status()
+            return Image.open(BytesIO(r.content)).convert("RGBA")
+    except Exception:
+        pass
+    return None
+
+
+def rounded(img, size, radius, bg):
+    s = 2
+    big = ImageOps.fit(img, (size[0] * s, size[1] * s), Image.LANCZOS)
+    mask = Image.new("L", big.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, big.size[0] - 1, big.size[1] - 1], radius=radius * s, fill=255)
+    base = Image.new("RGBA", big.size, bg)
+    base.paste(big, (0, 0), mask)
+    return ctk.CTkImage(light_image=base, dark_image=base, size=size)
+
+
+def initial_elapsed():
+    try:
+        if "--initial-elapsed" in sys.argv:
+            return max(0, int(float(sys.argv[sys.argv.index("--initial-elapsed") + 1])))
+    except Exception:
+        pass
+    return 0
+
+
+def clock(seconds):
+    m, s = divmod(max(0, int(seconds)), 60)
+    return f"{m:02d}:{s:02d}"
+
+
+class ActivityWindow(ctk.CTk):
+    def __init__(self):
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"QuestPhantom.Activity.{APPLICATION_ID}")
+        except Exception:
+            pass
+        super().__init__()
+        ctk.set_appearance_mode("dark")
+        self.title(f"{GAME_NAME} - QuestPhantom")
+        self.geometry("440x530")
+        self.resizable(False, False)
+        self.configure(fg_color=BG)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+        self.tile_pil = load_image("qp_tile.png", TILE_URL)
+        self.hero_pil = load_image("qp_hero.png", HERO_URL)
+        if self.tile_pil:
+            ico = self.tile_pil.resize((256, 256), Image.LANCZOS)
+            self._icon = ImageTk.PhotoImage(ico)
+            self.iconphoto(True, self._icon)
+            ico_path = bundled("qp_icon.ico")
+            if ico_path:
+                try:
+                    self.iconbitmap(ico_path)
+                except Exception:
+                    pass
+
+        card = ctk.CTkFrame(self, fg_color=CARD, corner_radius=16, border_width=1, border_color=BORDER)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        hero = ctk.CTkLabel(card, text="", width=406, height=180, fg_color="#20242F", corner_radius=14)
+        hero.pack(padx=1, pady=(1, 0))
+        if self.hero_pil:
+            hero.configure(image=rounded(self.hero_pil, (406, 180), 14, CARD), fg_color="transparent")
+
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.pack(fill="x", padx=20, pady=(16, 0))
+        if self.tile_pil:
+            ctk.CTkLabel(head, text="", image=rounded(self.tile_pil, (52, 52), 12, CARD)).pack(side="left")
+        names = ctk.CTkFrame(head, fg_color="transparent")
+        names.pack(side="left", padx=14, fill="x", expand=True)
+        ctk.CTkLabel(names, text=GAME_NAME, font=ctk.CTkFont(family="Segoe UI Semibold", size=19),
+                     text_color=TEXT, anchor="w").pack(fill="x")
+        ctk.CTkLabel(names, text=REWARD_NAME or QUEST_NAME, font=ctk.CTkFont(family="Segoe UI", size=13),
+                     text_color=DIM, anchor="w").pack(fill="x")
+
+        status = ctk.CTkFrame(card, fg_color="transparent")
+        status.pack(fill="x", padx=20, pady=(18, 0))
+        self.dot = ctk.CTkLabel(status, text="●", text_color=AMBER, font=ctk.CTkFont(size=14))
+        self.dot.pack(side="left")
+        self.status = ctk.CTkLabel(status, text="Connecting to Discord…", text_color=DIM,
+                                   font=ctk.CTkFont(family="Segoe UI", size=13))
+        self.status.pack(side="left", padx=(6, 0))
+
+        self.bar = ctk.CTkProgressBar(card, height=10, corner_radius=5, progress_color=ACCENT, fg_color="#262C3A")
+        self.bar.pack(fill="x", padx=20, pady=(12, 0))
+        self.bar.set(0)
+        foot = ctk.CTkFrame(card, fg_color="transparent")
+        foot.pack(fill="x", padx=20, pady=(8, 0))
+        self.pct = ctk.CTkLabel(foot, text="0%", text_color=ACCENT, font=ctk.CTkFont(family="Segoe UI Semibold", size=13))
+        self.pct.pack(side="left")
+        self.time_label = ctk.CTkLabel(foot, text="", text_color=DIM, font=ctk.CTkFont(family="Segoe UI", size=13))
+        self.time_label.pack(side="right")
+
+        self.note = ctk.CTkLabel(card, text="Keep this window open until it reaches 100%.", text_color=MUTED,
+                                 font=ctk.CTkFont(family="Segoe UI", size=12))
+        self.note.pack(pady=(14, 0))
+        self.stop_btn = ctk.CTkButton(card, text="Stop", height=40, corner_radius=10, fg_color="transparent",
+                                      hover_color="#1A1F2B", border_width=1, border_color="#3A4254", text_color=TEXT,
+                                      font=ctk.CTkFont(family="Segoe UI Semibold", size=13), command=self.destroy)
+        self.stop_btn.pack(fill="x", padx=20, pady=(14, 20), side="bottom")
+
+        self.connected = None
+        self.initial = initial_elapsed()
+        self.start = time.time()
+        self.rpc = None
+        threading.Thread(target=self._rpc_loop, daemon=True).start()
+        self._tick()
+
+    def _set_connected(self, ok):
+        if ok == self.connected:
+            return
+        self.connected = ok
+        self.dot.configure(text_color=ACCENT if ok else RED)
+        self.status.configure(text="Connected to Discord" if ok else "Discord not found – open the Discord desktop app")
+
+    def _tick(self):
+        elapsed = self.initial + int(time.time() - self.start)
+        if TARGET_SECONDS > 0:
+            shown = min(elapsed, TARGET_SECONDS)
+            self.bar.set(shown / TARGET_SECONDS)
+            self.pct.configure(text=f"{int(shown * 100 / TARGET_SECONDS)}%")
+            self.time_label.configure(text=f"{clock(shown)} / {clock(TARGET_SECONDS)}")
+            if elapsed >= TARGET_SECONDS:
+                self.note.configure(text="Quest complete – claim your reward in Discord.", text_color=ACCENT)
+                self.stop_btn.configure(text="Close")
+                self.after(4000, self.destroy)
+                return
+        else:
+            self.time_label.configure(text=clock(elapsed))
+        self.after(1000, self._tick)
+
+    def _rpc_loop(self):
+        start = int(time.time()) - self.initial
+        while True:
+            try:
+                if self.rpc is None:
+                    self.rpc = Presence(APPLICATION_ID)
+                    self.rpc.connect()
+                self.rpc.update(state="In Game", details="Playing", name=GAME_NAME, large_text=GAME_NAME, start=start)
+                self.after(0, lambda: self._set_connected(True))
+            except Exception:
+                self.rpc = None
+                self.after(0, lambda: self._set_connected(False))
+            time.sleep(15)
+
+
+if __name__ == "__main__":
+    ActivityWindow().mainloop()
+'''
+
 
 # ===================== IMAGES & ICONS =====================
 def _font(size, bold=False):
@@ -1350,7 +1431,8 @@ class QuestSpooferApp(ctk.CTk):
                     app_id=app_id, app_name=info["app_name"], quest_id=info["quest_id"],
                     target_seconds=info["target_seconds"], primary_color=info["primary_color"],
                     secondary_color=info["secondary_color"], quest_name=info["quest_name"],
-                    hero_asset=info.get("hero_asset"), progress_callback=self.set_status)
+                    hero_asset=info.get("hero_asset"), progress_callback=self.set_status,
+                    game_tile=info.get("game_tile"), reward_name=info.get("reward_name"))
 
         def done():
             self.building.discard(app_id)
