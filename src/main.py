@@ -8,25 +8,41 @@ import ctypes
 import shutil
 from datetime import datetime, timezone
 import threading
+import queue
+import math
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 import customtkinter as ctk
-from tkinter import ttk, messagebox
+from tkinter import messagebox
 import webbrowser
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageOps, ImageTk, ImageDraw, ImageFont, ImageChops
 from io import BytesIO
 
 APP_NAME = "QuestPhantom"
 def resource_path(relative_path):
-    base_path = getattr(sys, "_MEIPASS", os.path.abspath("."))
+    # Frozen: files are unpacked to _MEIPASS. From source: logo files live next to src/.
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     return os.path.join(base_path, relative_path)
 
 LOGO_PATH = resource_path("logo.png")
 ICON_PATH = resource_path("logo.ico")
-BG_COLOR = "#101217"
-PANEL_COLOR = "#171a22"
-CARD_COLOR = "#20242f"
-CARD_SELECTED_COLOR = "#2e3651"
-ACCENT_COLOR = "#6ee7b7"
-MUTED_TEXT = "#9aa3b2"
+BG_COLOR = "#0E1015"
+PANEL_COLOR = "#12151C"
+CARD_COLOR = "#161922"
+NAV_ACTIVE = "#1F2533"
+NAV_HOVER = "#1A1F2B"
+BORDER = "#1F2430"
+BORDER_STRONG = "#2C3345"
+TEXT = "#E6EAF2"
+TEXT_DIM = "#A3ABBA"
+MUTED_TEXT = "#8B93A3"
+ACCENT_COLOR = "#6EE7B7"
+ACCENT_HOVER = "#4FD0A1"
+ACCENT_TEXT = "#06281C"
+AMBER = "#FBBF24"
+QUESTPHANTOM_SCRIPT_URL = "https://raw.githubusercontent.com/SimpliAj/QuestPhantom/refs/heads/main/main.js"
+QUESTPHANTOM_README_URL = "https://github.com/SimpliAj/QuestPhantom#-installation--usage"
 
 # ===================== DEPENDENCIES =====================
 def install_dependencies():
@@ -130,7 +146,11 @@ def extract_quest_info(quest):
         quest_support = "unknown"
 
     assets = config.get("assets", {})
-    hero_asset = assets.get("hero") if isinstance(assets, dict) else None
+    if not isinstance(assets, dict):
+        assets = {}
+    hero_asset = assets.get("hero")
+    game_tile = next((assets.get(k) for k in ("game_tile_dark", "game_tile_light", "game_tile")
+                      if assets.get(k) and assets.get(k) != "PLACEHOLDER"), None)
 
     game_domains = {"steampowered.com", "epicgames.com", "battle.net", "origin.com",
                     "xbox.com", "playstation.com", "nintendo.com", "minecraft.net",
@@ -145,9 +165,15 @@ def extract_quest_info(quest):
     first_reward = rewards[0] if rewards else {}
     reward_name = first_reward.get("messages", {}).get("name", "") if rewards else ""
     reward_type = first_reward.get("type") if rewards else None
+    orb_quantity = first_reward.get("orb_quantity") if rewards else None
 
+    # Discord reward types: 1 = redeemable code/item, 3 = avatar decoration, 4 = orbs.
     n = reward_name.lower()
-    if reward_type == 1:
+    if orb_quantity or reward_type == 4:
+        reward_category = "orbs"
+    elif reward_type == 3:
+        reward_category = "decoration"
+    elif reward_type == 1:
         reward_category = "game_item"
     elif any(k in n for k in ["orb", "coin", "token", "credit", "gem", "gold", "currency",
                              "points", "cash", "resource", "material", "shard", "crystal"]):
@@ -178,6 +204,11 @@ def extract_quest_info(quest):
         "is_game": is_game,
         "reward_name": str(reward_name),
         "reward_category": reward_category,
+        "orb_quantity": int(orb_quantity or 0),
+        "reward_asset": first_reward.get("asset") or "",
+        "game_tile": game_tile,
+        "publisher": config.get("messages", {}).get("game_publisher", "") or "",
+        "expires_at": config.get("expires_at") or "",
         "quest_support": quest_support,
         "task_keys": task_keys,
     }
@@ -225,32 +256,6 @@ def get_steam_appid(app_id, app_name):
             return sku.get("id") or sku.get("sku")
     return None
 
-
-def load_cdn_image(quest_id, hero_asset, size=(244, 137)):
-    if "/" in hero_asset:
-        url = f"https://cdn.discordapp.com/{hero_asset}"
-    else:
-        url = f"https://cdn.discordapp.com/quests/{quest_id}/{hero_asset}"
-    try:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        img = fit_hero_image(Image.open(BytesIO(response.content)), size)
-        return ctk.CTkImage(light_image=img, dark_image=img, size=size)
-    except Exception:
-        return None
-
-def fit_hero_image(image, size, zoom=1.62):
-    crop_size = (
-        max(1, int(size[0] / zoom)),
-        max(1, int(size[1] / zoom)),
-    )
-    cropped = ImageOps.fit(image, crop_size, Image.LANCZOS, centering=(0.5, 0.5))
-    fitted = cropped.resize(size, Image.LANCZOS)
-    if fitted.mode in ("RGBA", "LA"):
-        background = Image.new("RGBA", fitted.size, CARD_COLOR)
-        background.alpha_composite(fitted.convert("RGBA"))
-        return background.convert("RGB")
-    return fitted.convert("RGB")
 
 def load_logo_image(size=(64, 64)):
     if not os.path.exists(LOGO_PATH):
@@ -332,25 +337,23 @@ def find_existing_spoofer_exe(app_id):
         pass
     if not os.path.isdir(app_dir):
         return None
-    try:
-        for name in os.listdir(app_dir):
-            exe_path = os.path.join(app_dir, name)
-            if name.lower().endswith(".exe") and os.path.isfile(exe_path):
-                return exe_path
-    except Exception:
-        pass
+    for root, _dirs, files in os.walk(app_dir):
+        for name in files:
+            if name.lower().endswith(".exe"):
+                return os.path.join(root, name)
     return None
 
-def cleanup_spoofer_exe(exe_path):
+def cleanup_spoofer_exe(exe_path, app_id):
+    app_dir = questphantom_app_dir(app_id)
     try:
         if exe_path and os.path.exists(exe_path):
             os.remove(exe_path)
-        folder = os.path.dirname(exe_path)
-        manifest = os.path.join(folder, "build.json")
+        manifest = build_manifest_path(app_id)
         if os.path.exists(manifest):
             os.remove(manifest)
-        if os.path.isdir(folder) and not os.listdir(folder):
-            os.rmdir(folder)
+        for root, _dirs, _files in sorted(os.walk(app_dir), key=lambda w: len(w[0]), reverse=True):
+            if not os.listdir(root):
+                os.rmdir(root)
     except Exception:
         pass
 
@@ -412,21 +415,28 @@ def create_spoofer_exe(app_id, app_name, quest_id, target_seconds, primary_color
     if progress_callback:
         progress_callback(f"Looking up exe name for {app_name}...")
     detectable = get_detectable_exe(app_id, app_name)
+    sub_dirs = []
     if detectable:
-        exe_name = os.path.basename(detectable).replace(".exe", "").replace(".app", "")
+        # Discord matches running games by the end of their path (e.g. "win64/arkascended_be.exe"),
+        # so rebuild those folders instead of dropping the exe straight into the app folder.
+        parts = [p for p in detectable.replace("\\", "/").split("/")
+                 if p and p not in (".", "..") and ":" not in p]
+        sub_dirs = parts[:-1]
+        exe_name = os.path.basename(parts[-1] if parts else detectable).replace(".exe", "").replace(".app", "")
         if progress_callback:
             progress_callback(f"Found: {detectable}")
     else:
         exe_name = f"Quest_{safe_name}"
         if progress_callback:
-            progress_callback(f"Not in detectable list, using fallback name")
+            progress_callback("Not in detectable list, using fallback name")
 
     game_dir = questphantom_app_dir(app_id)
-    os.makedirs(game_dir, exist_ok=True)
+    exe_dir = os.path.join(game_dir, *sub_dirs)
+    os.makedirs(exe_dir, exist_ok=True)
     if progress_callback:
-        progress_callback(f"Creating spoofing exe in: {game_dir}")
+        progress_callback(f"Creating spoofing exe in: {exe_dir}")
 
-    exe_path = os.path.join(game_dir, f"{exe_name}.exe")
+    exe_path = os.path.join(exe_dir, f"{exe_name}.exe")
     dist_exe = os.path.join("dist", f"{exe_name}.exe")
 
     code = f'''# -*- coding: utf-8 -*-
@@ -685,147 +695,152 @@ exe = EXE(
             progress_callback(f"Error: {e}")
         return None
 
-# ===================== QUEST CARD =====================
-class QuestCard(ctk.CTkFrame):
-    CARD_W = 280
-    IMG_H = 158
+# ===================== IMAGES & ICONS =====================
+def _font(size, bold=False):
+    for name in (("segoeuib.ttf", "arialbd.ttf") if bold else ("segoeui.ttf", "arial.ttf")):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
 
-    def __init__(self, parent, info: dict, on_select=None, **kwargs):
-        super().__init__(
-            parent,
-            width=self.CARD_W,
-            corner_radius=10,
-            fg_color=CARD_COLOR,
-            border_width=1,
-            border_color="#2d3442",
-            **kwargs
-        )
-        self.info = info
-        self.selected = False
-        self.on_select = on_select
-        self._hero_img = None
+def rounded_image(pil, size, radius, bg):
+    scale = 2
+    w, h = size[0] * scale, size[1] * scale
+    img = ImageOps.fit(pil.convert("RGBA"), (w, h), Image.LANCZOS)
+    mask = Image.new("L", (w * 2, h * 2), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w * 2 - 1, h * 2 - 1], radius=radius * scale * 2, fill=255)
+    mask = mask.resize((w, h), Image.LANCZOS)
+    img.putalpha(ImageChops.multiply(img.getchannel("A"), mask))
+    base = Image.new("RGBA", (w, h), bg)
+    base.alpha_composite(img)
+    return ctk.CTkImage(light_image=base, dark_image=base, size=size)
 
-        self.hero_label = ctk.CTkLabel(
-            self, text="", width=self.CARD_W - 16, height=self.IMG_H,
-            fg_color=CARD_COLOR, corner_radius=0
-        )
-        self.hero_label.pack(padx=8, pady=(8, 4))
+TILE_COLORS = ["#7A4BD1", "#2F7D5B", "#B2452F", "#2563EB", "#C2410C", "#0F766E", "#8A6A1F", "#1D4ED8", "#9D174D"]
 
-        name_row = ctk.CTkFrame(self, fg_color="transparent")
-        name_row.pack(padx=10, pady=(4, 0), fill="x")
-        ctk.CTkLabel(
-            name_row,
-            text=info["app_name"],
-            font=ctk.CTkFont(size=15, weight="bold"),
-            wraplength=190,
-            anchor="w"
-        ).pack(side="left")
+def initials_image(name, size, radius, bg):
+    words = [w for w in "".join(c if c.isalnum() else " " for c in name).split() if w]
+    letters = "".join(w[0] for w in words[:2]).upper() or "?"
+    color = TILE_COLORS[sum(map(ord, name)) % len(TILE_COLORS)]
+    s = size[0] * 4
+    im = Image.new("RGBA", (s, s), color)
+    d = ImageDraw.Draw(im)
+    f = _font(int(s * 0.36), bold=True)
+    box = d.textbbox((0, 0), letters, font=f)
+    d.text(((s - (box[2] - box[0])) / 2 - box[0], (s - (box[3] - box[1])) / 2 - box[1]), letters, font=f, fill="#FFFFFF")
+    return rounded_image(im, size, radius, bg)
 
-        badges = ctk.CTkFrame(name_row, fg_color="transparent")
-        badges.pack(side="right")
-        duration_label = self._duration_badge(info.get("target_seconds", 0))
-        if duration_label:
-            ctk.CTkLabel(
-                badges,
-                text=duration_label,
-                fg_color="#303847",
-                corner_radius=5,
-                text_color="#d9e1ee",
-                font=ctk.CTkFont(size=10, weight="bold"),
-                padx=6,
-                pady=1
-            ).pack(side="left", padx=(0, 5))
+def orb_image(size, bg):
+    s = 256
+    im = Image.new("RGBA", (s, s), "#1E2042")
+    d = ImageDraw.Draw(im)
+    d.ellipse([28, 28, 228, 228], fill="#5B5FEF")
+    d.ellipse([63, 63, 193, 193], fill="#8B8CF8")
+    c = s / 2
+    d.polygon([(c, 63), (c + 22, c - 22), (193, c), (c + 22, c + 22), (c, 193), (c - 22, c + 22), (63, c), (c - 22, c - 22)], fill="#FFFFFF")
+    return rounded_image(im, size, max(4, size[0] // 5), bg)
 
-        category_label, category_color = self._category_badge(info)
-        ctk.CTkLabel(
-            badges,
-            text=category_label,
-            fg_color=category_color,
-            corner_radius=5,
-            text_color="#0b0f14",
-            font=ctk.CTkFont(size=10, weight="bold"),
-            padx=6,
-            pady=1
-        ).pack(side="left")
+def symbol_image(kind, size, bg):
+    s = 256
+    tint = {"decoration": ("#3A1D3F", "#F0ABFC"), "game_item": ("#2A2414", "#FCD34D")}.get(kind, ("#232938", "#A3ABBA"))
+    im = Image.new("RGBA", (s, s), tint[0])
+    d = ImageDraw.Draw(im)
+    if kind == "decoration":
+        d.ellipse([58, 70, 198, 210], outline=tint[1], width=16)
+        d.ellipse([103, 115, 153, 165], fill=tint[1])
+    else:
+        d.rounded_rectangle([56, 104, 200, 208], radius=14, outline=tint[1], width=14)
+        d.line([128, 104, 128, 208], fill=tint[1], width=14)
+        d.line([56, 140, 200, 140], fill=tint[1], width=14)
+    return rounded_image(im, size, max(4, size[0] // 5), bg)
 
-        ctk.CTkLabel(
-            self,
-            text=info["quest_name"] or info["app_name"],
-            text_color=MUTED_TEXT,
-            font=ctk.CTkFont(size=12),
-            wraplength=240,
-            anchor="w"
-        ).pack(padx=10, fill="x")
+def line_icon(kind, color, size=18):
+    s = size * 6
+    im = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    w = max(2, int(s * 0.09))
+    p = lambda *v: [x * s for x in v]
+    if kind == "grid":
+        for x, y in ((0.12, 0.12), (0.58, 0.12), (0.12, 0.58), (0.58, 0.58)):
+            d.rounded_rectangle(p(x, y, x + 0.3, y + 0.3), radius=int(s * 0.06), outline=color, width=w)
+    elif kind == "clock":
+        d.ellipse(p(0.1, 0.1, 0.9, 0.9), outline=color, width=w)
+        d.line(p(0.5, 0.28, 0.5, 0.52, 0.66, 0.62), fill=color, width=w, joint="curve")
+    elif kind == "check":
+        d.line(p(0.14, 0.52, 0.38, 0.76, 0.86, 0.26), fill=color, width=w, joint="curve")
+    elif kind == "video":
+        d.rounded_rectangle(p(0.08, 0.22, 0.92, 0.78), radius=int(s * 0.1), outline=color, width=w)
+        d.polygon(p(0.42, 0.37, 0.64, 0.5, 0.42, 0.63), fill=color)
+    elif kind == "chart":
+        for x, top in ((0.2, 0.45), (0.45, 0.15), (0.7, 0.55)):
+            d.line(p(x, top, x, 0.85), fill=color, width=w)
+        d.line(p(0.06, 0.88, 0.94, 0.88), fill=color, width=w)
+    elif kind == "help":
+        d.ellipse(p(0.1, 0.1, 0.9, 0.9), outline=color, width=w)
+        d.arc(p(0.36, 0.26, 0.64, 0.54), start=180, end=90, fill=color, width=w)
+        d.line(p(0.5, 0.54, 0.5, 0.62), fill=color, width=w)
+        d.ellipse(p(0.46, 0.7, 0.54, 0.78), fill=color)
+    elif kind == "settings":
+        for y, x in ((0.25, 0.35), (0.5, 0.65), (0.75, 0.3)):
+            d.line(p(0.1, y, 0.9, y), fill=color, width=w)
+            d.ellipse(p(x - 0.09, y - 0.09, x + 0.09, y + 0.09), fill=PANEL_COLOR, outline=color, width=w)
+    elif kind == "refresh":
+        d.arc(p(0.14, 0.14, 0.86, 0.86), start=40, end=330, fill=color, width=w)
+        d.polygon(p(0.92, 0.12, 0.92, 0.46, 0.6, 0.38), fill=color)
+    im = im.resize((size * 2, size * 2), Image.LANCZOS)
+    return ctk.CTkImage(light_image=im, dark_image=im, size=(size, size))
 
-        if info.get("reward_name"):
-            ctk.CTkLabel(
-                self,
-                text=info["reward_name"],
-                text_color="#f8d66d",
-                font=ctk.CTkFont(size=11),
-                wraplength=240,
-                anchor="w"
-            ).pack(padx=10, fill="x")
+def cdn_url(path, quest_id=""):
+    if not path or path == "PLACEHOLDER":
+        return None
+    if path.startswith("http"):
+        return path
+    if "/" in path:
+        return f"https://cdn.discordapp.com/{path}"
+    return f"https://cdn.discordapp.com/quests/{quest_id}/{path}"
 
-        ctk.CTkLabel(
-            self,
-            text=f"Expires: {info['expires']}",
-            text_color="#737d8d",
-            font=ctk.CTkFont(size=11),
-            anchor="w"
-        ).pack(padx=10, fill="x")
+def reward_image_url(info):
+    asset = info.get("reward_asset") or ""
+    if not asset or asset == "PLACEHOLDER":
+        return None
+    if asset.lower().endswith((".mp4", ".webm")):
+        # Decorations ship as video; Discord's media proxy returns a still frame.
+        path = asset if "/" in asset else f"quests/{info.get('quest_id')}/{asset}"
+        return f"https://media.discordapp.net/{path}?format=png&width=160&height=160"
+    return cdn_url(asset, info.get("quest_id"))
 
-        self.status_label = ctk.CTkLabel(
-            self, text="Ready", text_color=ACCENT_COLOR,
-            font=ctk.CTkFont(size=11), anchor="w"
-        )
-        self.status_label.pack(padx=10, pady=(2, 8), fill="x")
+def parse_iso(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
-        for widget in self.winfo_children():
-            widget.bind("<Button-1>", self._toggle)
-        self.bind("<Button-1>", self._toggle)
+def expires_text(info):
+    exp = parse_iso(info.get("expires_at"))
+    if not exp:
+        return info.get("expires", ""), False
+    left = (exp - datetime.now(timezone.utc)).total_seconds()
+    if left <= 0:
+        return "expired", True
+    if left < 86400:
+        return f"in {max(1, int(left // 3600))} h", True
+    days = math.ceil(left / 86400)
+    return (f"in {days} day" if days == 1 else f"in {days} days"), days <= 3
 
-        if info["quest_id"] and info.get("hero_asset"):
-            threading.Thread(target=self._load_hero, daemon=True).start()
+def fmt_clock(seconds):
+    m, s = divmod(max(0, int(seconds)), 60)
+    return f"{m:02d}:{s:02d}"
 
-    def _load_hero(self):
-        img = load_cdn_image(self.info["quest_id"], self.info["hero_asset"],
-                             size=(self.CARD_W - 16, self.IMG_H))
-        if img:
-            self._hero_img = img
-            self.after(0, lambda: self.hero_label.configure(image=img))
+def fmt_duration(seconds):
+    if seconds < 60:
+        return f"{int(seconds)} sec"
+    minutes = int(round(seconds / 60))
+    if minutes < 60:
+        return f"{minutes} min"
+    return f"{minutes // 60} h {minutes % 60} min" if minutes % 60 else f"{minutes // 60} h"
 
-    def _toggle(self, _event=None):
-        self.selected = not self.selected
-        self.configure(
-            fg_color=CARD_SELECTED_COLOR if self.selected else CARD_COLOR,
-            border_color=ACCENT_COLOR if self.selected else "#2d3442"
-        )
-        if self.on_select:
-            self.on_select(self)
-
-    def set_status(self, text, color=ACCENT_COLOR):
-        self.after(0, lambda: self.status_label.configure(text=text, text_color=color))
-
-    def _category_badge(self, info):
-        labels = {
-            "orbs": ("ORBS", "#8dd4ff"),
-            "decoration": ("DECOR", "#f6c177"),
-            "game_item": ("ITEM", ACCENT_COLOR),
-            "other": ("OTHER", "#c8d3f5"),
-            "none": ("QUEST", "#aab2c0"),
-        }
-        return labels.get(info.get("reward_category"), labels["none"])
-
-    def _duration_badge(self, seconds):
-        if not seconds:
-            return ""
-        minutes = max(1, int(round(seconds / 60)))
-        if minutes < 60:
-            return f"{minutes}M"
-        hours = minutes // 60
-        rest = minutes % 60
-        return f"{hours}H" if rest == 0 else f"{hours}H{rest}M"
+REWARD_KIND_LABEL = {"orbs": "Orbs", "decoration": "Avatar decoration", "game_item": "In-game item"}
+REWARD_KIND_COLOR = {"orbs": "#A5A6FB", "decoration": "#F0ABFC", "game_item": "#FCD34D"}
 
 
 # ===================== MAIN GUI =====================
@@ -837,152 +852,970 @@ class QuestSpooferApp(ctk.CTk):
         self.title(APP_NAME)
         self._apply_window_icon()
         self.geometry(self.settings.get("window_geometry", "1380x880"))
-        self.minsize(980, 720)
+        self.minsize(1120, 720)
         self.configure(fg_color=BG_COLOR)
         ctk.set_appearance_mode("dark")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        header = ctk.CTkFrame(self, fg_color=PANEL_COLOR, corner_radius=0)
-        header.pack(fill="x", padx=0, pady=0)
-
-        title_frame = ctk.CTkFrame(header, fg_color="transparent")
-        title_frame.pack(side="left", padx=22, pady=16)
-
-        self._logo_img = load_logo_image((58, 58))
-        ctk.CTkLabel(
-            title_frame,
-            text="" if self._logo_img else "QP",
-            image=self._logo_img,
-            width=58,
-            height=58,
-            fg_color="#0d1118",
-            corner_radius=8,
-            font=ctk.CTkFont(size=18, weight="bold")
-        ).pack(side="left", padx=(0, 14))
-
-        text_frame = ctk.CTkFrame(title_frame, fg_color="transparent")
-        text_frame.pack(side="left")
-        ctk.CTkLabel(
-            text_frame,
-            text=APP_NAME,
-            font=ctk.CTkFont(size=30, weight="bold"),
-            anchor="w"
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            text_frame,
-            text="Active Discord quest builder",
-            text_color=MUTED_TEXT,
-            font=ctk.CTkFont(size=13),
-            anchor="w"
-        ).pack(anchor="w")
-
-        toolbar = ctk.CTkFrame(header, fg_color="transparent")
-        toolbar.pack(side="right", padx=22, pady=16)
-
-        self.search_var = ctk.StringVar(value="")
-        self._filter_job = None
-        self.search_var.trace_add("write", lambda *_: self._queue_filter_apply())
-        ctk.CTkEntry(
-            toolbar,
-            width=260,
-            height=38,
-            placeholder_text="Search quests",
-            textvariable=self.search_var,
-            fg_color="#0d1118",
-            border_color="#2d3442"
-        ).pack(side="left", padx=(0, 10))
-
-        ctk.CTkButton(
-            toolbar,
-            text="↻",
-            width=42,
-            height=38,
-            fg_color=ACCENT_COLOR,
-            hover_color="#4fd0a1",
-            text_color="#0b0f14",
-            font=ctk.CTkFont(size=20, weight="bold"),
-            command=self.load_quests
-        ).pack(side="left")
-
-        ctk.CTkButton(
-            toolbar,
-            text="?",
-            width=42,
-            height=38,
-            fg_color="#2f3544",
-            hover_color="#3c4658",
-            font=ctk.CTkFont(size=17, weight="bold"),
-            command=self.show_wiki
-        ).pack(side="left", padx=(10, 0))
-
-        filter_frame = ctk.CTkFrame(self, fg_color="transparent")
-        filter_frame.pack(pady=(16, 6))
-        self.active_filter = "all"
-        self._filter_btns = {}
-        filters = [
-            ("all", "All Quests"),
-            ("orbs", "Orbs Only"),
-            ("decoration", "Decoration Only"),
-            ("game_item", "Game Items Only"),
-        ]
-        for fid, flabel in filters:
-            btn = ctk.CTkButton(
-                filter_frame,
-                text=flabel,
-                width=150,
-                height=36,
-                fg_color=ACCENT_COLOR if fid == "all" else "#171a22",
-                hover_color="#273044",
-                text_color="#0b0f14" if fid == "all" else "#d9e1ee",
-                border_width=1,
-                border_color="#303847",
-                command=lambda f=fid: self._apply_filter(f)
-            )
-            btn.pack(side="left", padx=4)
-            self._filter_btns[fid] = btn
-
-        self.scroll_frame = ctk.CTkScrollableFrame(
-            self,
-            fg_color="transparent",
-            scrollbar_button_color="#303847",
-            scrollbar_button_hover_color="#465166"
-        )
-        self.scroll_frame.pack(fill="both", expand=True, padx=20, pady=10)
-        self._last_cols = 0
-        self._resize_job = None
-        self._pending_cols = None
-        self.scroll_frame.bind("<Configure>", self._queue_grid_reflow, add="+")
-
-        btn_frame = ctk.CTkFrame(self, fg_color=PANEL_COLOR, corner_radius=0)
-        btn_frame.pack(fill="x", pady=(0, 0))
-        inner_actions = ctk.CTkFrame(btn_frame, fg_color="transparent")
-        inner_actions.pack(pady=12)
-        ctk.CTkButton(inner_actions, text="Build Selected", width=140, command=self.build_selected).pack(side="left", padx=6)
-        ctk.CTkButton(inner_actions, text="Start Selected", width=140, command=self.start_selected).pack(side="left", padx=6)
         self.keep_exe_var = ctk.BooleanVar(value=bool(self.settings.get("keep_exe_after_session", False)))
-        ctk.CTkButton(
-            inner_actions,
-            text="⚙ Settings",
-            width=118,
-            height=32,
-            fg_color="#2f3544",
-            hover_color="#3c4658",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            command=self.show_settings
-        ).pack(side="left", padx=6)
-
-        self.status = ctk.CTkLabel(self, text="Ready...", text_color=MUTED_TEXT)
-        self.status.pack(pady=(8, 10))
-
-        self.cards = []
-        self._card_cache = {}
-        self._empty_state = None
+        self._ui_queue = queue.Queue()
+        self._image_pool = ThreadPoolExecutor(max_workers=6)
+        self._image_cache = {}
+        self._pil_cache = {}
+        self._build_lock = threading.Lock()
+        self.sessions = {}
+        self.building = set()
         self.built_exes = {}
         self._all_infos = []
+        self._video_infos = []
         self._total_raw = 0
         self._unsupported_count = 0
+        self._loaded_at = None
+        self._row_widgets = {}
+        self._session_widgets = {}
+        self.reward_filter = "All"
+        self.search_text = ""
+        self._filter_job = None
+        self.stats_range = "All time"
+        self.current_page = "available"
+
+        self.font_h1 = ctk.CTkFont(family="Segoe UI Semibold", size=24)
+        self.font_h2 = ctk.CTkFont(family="Segoe UI Semibold", size=18)
+        self.font_body = ctk.CTkFont(family="Segoe UI", size=14)
+        self.font_bold = ctk.CTkFont(family="Segoe UI Semibold", size=14)
+        self.font_small = ctk.CTkFont(family="Segoe UI", size=12)
+        self.font_small_bold = ctk.CTkFont(family="Segoe UI Semibold", size=12)
+        self.font_label = ctk.CTkFont(family="Segoe UI Semibold", size=11)
+        self.font_big = ctk.CTkFont(family="Segoe UI Semibold", size=30)
+
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self._build_sidebar()
+        self.main = ctk.CTkFrame(self, fg_color=BG_COLOR, corner_radius=0)
+        self.main.grid(row=0, column=1, sticky="nsew")
+        self.main.grid_columnconfigure(0, weight=1)
+        self.main.grid_rowconfigure(0, weight=1)
+        self.page_host = ctk.CTkFrame(self.main, fg_color=BG_COLOR, corner_radius=0)
+        self.page_host.grid(row=0, column=0, sticky="nsew", padx=32, pady=(24, 8))
+        self.status = ctk.CTkLabel(self.main, text="", text_color=MUTED_TEXT, font=self.font_small, anchor="w")
+        self.status.grid(row=1, column=0, sticky="ew", padx=32, pady=(0, 10))
+
+        self.after(50, self._drain_ui_queue)
+        self.after(1000, self._tick_sessions)
+        self.after(30000, self._tick_sources_label)
+        self.show_page("available")
         self.load_quests()
 
+    # ---------- threading helpers ----------
+    def run_on_ui(self, fn):
+        self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self):
+        try:
+            while True:
+                self._ui_queue.get_nowait()()
+        except queue.Empty:
+            pass
+        self.after(50, self._drain_ui_queue)
+
+    def set_status(self, text):
+        self.run_on_ui(lambda: self.status.configure(text=text))
+
+    # ---------- images ----------
+    def _fetch_pil(self, url):
+        if url in self._pil_cache:
+            return self._pil_cache[url]
+        try:
+            r = requests.get(url, timeout=10)
+            r.raise_for_status()
+            img = Image.open(BytesIO(r.content))
+            img.load()
+        except Exception:
+            img = None
+        self._pil_cache[url] = img
+        return img
+
+    def load_image(self, label, url, size, radius, bg, fallback):
+        label.configure(image=fallback)
+        label._qp_image = fallback
+        if not url:
+            return
+        key = (url, size, radius, bg)
+        if key in self._image_cache:
+            label.configure(image=self._image_cache[key])
+            label._qp_image = self._image_cache[key]
+            return
+
+        def work():
+            pil = self._fetch_pil(url)
+            if pil is None:
+                return
+
+            def apply():
+                if key not in self._image_cache:
+                    self._image_cache[key] = rounded_image(pil, size, radius, bg)
+                if label.winfo_exists():
+                    label.configure(image=self._image_cache[key])
+                    label._qp_image = self._image_cache[key]
+            self.run_on_ui(apply)
+        self._image_pool.submit(work)
+
+    def game_icon(self, parent, info, size, bg):
+        label = ctk.CTkLabel(parent, text="", width=size, height=size)
+        self.load_image(label, cdn_url(info.get("game_tile"), info.get("quest_id")), (size, size),
+                        max(6, size // 4), bg, initials_image(info.get("app_name", "?"), (size, size), max(6, size // 4), bg))
+        return label
+
+    def reward_icon(self, parent, info, size, bg):
+        label = ctk.CTkLabel(parent, text="", width=size, height=size)
+        kind = info.get("reward_category")
+        if kind == "orbs":
+            label.configure(image=orb_image((size, size), bg))
+            label._qp_image = label.cget("image")
+            return label
+        self.load_image(label, info.get("reward_image_url") or reward_image_url(info), (size, size),
+                        max(6, size // 4), bg, symbol_image(kind, (size, size), bg))
+        return label
+
+    # ---------- sidebar ----------
+    def _build_sidebar(self):
+        bar = ctk.CTkFrame(self, fg_color=PANEL_COLOR, corner_radius=0, width=236, border_width=0)
+        bar.grid(row=0, column=0, sticky="nsw")
+        bar.grid_propagate(False)
+        bar.pack_propagate(False)
+        ctk.CTkFrame(self, fg_color=BORDER, width=1, corner_radius=0).grid(row=0, column=0, sticky="nse")
+
+        brand = ctk.CTkFrame(bar, fg_color="transparent")
+        brand.pack(fill="x", padx=20, pady=(22, 22))
+        self._logo_img = load_logo_image((38, 38))
+        ctk.CTkLabel(brand, text="" if self._logo_img else "QP", image=self._logo_img, width=38, height=38).pack(side="left")
+        ctk.CTkLabel(brand, text=APP_NAME, font=ctk.CTkFont(family="Segoe UI Semibold", size=18),
+                     text_color=TEXT).pack(side="left", padx=(12, 0))
+
+        self.nav = {}
+        self._nav_label(bar, "QUESTS", top=0)
+        self._nav_item(bar, "available", "Available", "grid")
+        self._nav_item(bar, "running", "Running", "clock")
+        self._nav_item(bar, "completed", "Completed", "check")
+        self._nav_item(bar, "video", "Video quests", "video")
+        self._nav_label(bar, "INSIGHTS", top=16)
+        self._nav_item(bar, "stats", "Stats", "chart")
+
+        bottom = ctk.CTkFrame(bar, fg_color="transparent")
+        bottom.pack(side="bottom", fill="x", pady=(0, 16))
+        self.sources_box = ctk.CTkFrame(bottom, fg_color=CARD_COLOR, corner_radius=10)
+        self.sources_box.pack(fill="x", padx=14, pady=(10, 0), side="bottom")
+        self.sources_label = ctk.CTkLabel(self.sources_box, text="Loading quests…", font=self.font_small,
+                                          text_color=MUTED_TEXT, justify="left", anchor="w")
+        self.sources_label.pack(fill="x", padx=12, pady=10)
+        self._nav_item(bottom, "settings", "Settings", "settings", side="bottom")
+        self._nav_item(bottom, "help", "How it works", "help", side="bottom")
+
+    def _nav_label(self, parent, text, top):
+        ctk.CTkLabel(parent, text=text, font=self.font_label, text_color=MUTED_TEXT, anchor="w").pack(
+            fill="x", padx=26, pady=(top, 4))
+
+    def _nav_item(self, parent, key, text, icon, side="top"):
+        icons = (line_icon(icon, TEXT_DIM), line_icon(icon, ACCENT_COLOR))
+        btn = ctk.CTkButton(parent, text=text, image=icons[0], anchor="w", height=42, corner_radius=10,
+                            fg_color="transparent", hover_color=NAV_HOVER, text_color="#C9D1DE",
+                            font=self.font_body, compound="left", command=lambda: self.show_page(key))
+        btn.pack(fill="x", padx=14, pady=1, side=side)
+        badge = ctk.CTkLabel(btn, text="", font=self.font_small_bold, text_color=TEXT_DIM, fg_color=PANEL_COLOR,
+                             corner_radius=9, height=20)
+        badge.bind("<Button-1>", lambda _e: self.show_page(key))
+        self.nav[key] = (btn, badge, icons)
+
+    def _refresh_nav(self):
+        completed = len(self._completed_runs())
+        counts = {"available": len(self._all_infos), "running": len(self.sessions),
+                  "completed": completed, "video": len(self._video_infos)}
+        for key, (btn, badge, icons) in self.nav.items():
+            active = key == self.current_page
+            btn.configure(fg_color=NAV_ACTIVE if active else "transparent",
+                          text_color="#FFFFFF" if active else "#C9D1DE",
+                          image=icons[1] if active else icons[0])
+            n = counts.get(key)
+            if not n:
+                badge.place_forget()
+                continue
+            if key == "running":
+                badge.configure(text=f" {n} ", fg_color="#2D2410", text_color=AMBER, corner_radius=9)
+            else:
+                badge.configure(text=str(n), fg_color=NAV_ACTIVE if active else PANEL_COLOR, text_color=TEXT_DIM,
+                                corner_radius=0)
+            badge.place(relx=1.0, x=-12, rely=0.5, anchor="e")
+
+    def _tick_sources_label(self):
+        self._update_sources_label()
+        self.after(30000, self._tick_sources_label)
+
+    def _update_sources_label(self):
+        if not self._loaded_at:
+            return
+        mins = int((time.time() - self._loaded_at) // 60)
+        ago = "just now" if mins < 1 else f"{mins} min ago"
+        self.sources_label.configure(
+            text=f"{len(self._all_infos)} game quests · {self._unsupported_count} other\nUpdated {ago}")
+
+    # ---------- pages ----------
+    def show_page(self, key):
+        self.current_page = key
+        for w in self.page_host.winfo_children():
+            w.destroy()
+        self._row_widgets = {}
+        self._session_widgets = {}
+        self.status.configure(text="")
+        {"available": self._page_available, "running": self._page_running, "completed": self._page_completed,
+         "video": self._page_video, "stats": self._page_stats, "help": self._page_help,
+         "settings": self._page_settings}[key]()
+        self._refresh_nav()
+
+    def _page_header(self, parent, title, subtitle=""):
+        head = ctk.CTkFrame(parent, fg_color="transparent")
+        head.pack(fill="x", pady=(0, 16))
+        ctk.CTkLabel(head, text=title, font=self.font_h1, text_color=TEXT).pack(side="left")
+        if subtitle:
+            ctk.CTkLabel(head, text=subtitle, font=self.font_small, text_color=MUTED_TEXT).pack(side="left", padx=(14, 0), pady=(6, 0))
+        return head
+
+    def _card(self, parent, **kw):
+        return ctk.CTkFrame(parent, fg_color=CARD_COLOR, corner_radius=14, border_width=1, border_color=BORDER, **kw)
+
+    def _notice(self, parent, text):
+        box = ctk.CTkFrame(parent, fg_color="#1F1A0E", corner_radius=10, border_width=1, border_color="#4A3B12")
+        box.pack(fill="x", pady=(0, 12))
+        ctk.CTkLabel(box, text="!", width=22, height=22, corner_radius=11, fg_color=AMBER, text_color="#1F1A0E",
+                     font=self.font_small_bold).pack(side="left", padx=(14, 10), pady=10)
+        ctk.CTkLabel(box, text=text, font=self.font_body, text_color="#F5DFA0", anchor="w", justify="left",
+                     wraplength=900).pack(side="left", fill="x", expand=True, pady=10, padx=(0, 14))
+
+    def _empty(self, parent, text):
+        box = self._card(parent)
+        box.pack(fill="x", pady=4)
+        ctk.CTkLabel(box, text=text, font=self.font_body, text_color=MUTED_TEXT).pack(padx=20, pady=28)
+
+    # ----- available -----
+    def _page_available(self):
+        page = self.page_host
+        if self.sessions:
+            self._page_header(page, "Running now", "Keep the activity windows open until they reach 100%")
+            self._session_grid(page)
+            ctk.CTkFrame(page, fg_color="transparent", height=8).pack()
+
+        head = ctk.CTkFrame(page, fg_color="transparent")
+        head.pack(fill="x", pady=(0, 12))
+        ctk.CTkLabel(head, text="Available quests", font=self.font_h1 if not self.sessions else self.font_h2,
+                     text_color=TEXT).pack(side="left")
+        ctk.CTkButton(head, text="", image=line_icon("refresh", TEXT_DIM, 16), width=38, height=38, corner_radius=10,
+                      fg_color=CARD_COLOR, hover_color=NAV_HOVER, border_width=1, border_color=BORDER_STRONG,
+                      command=self.load_quests).pack(side="right")
+        seg = ctk.CTkSegmentedButton(head, values=["All", "Orbs", "Deco", "Items"], command=self._set_reward_filter,
+                                     height=38, font=self.font_small_bold, fg_color=CARD_COLOR,
+                                     selected_color=NAV_ACTIVE, selected_hover_color=NAV_ACTIVE,
+                                     unselected_color=CARD_COLOR, unselected_hover_color=NAV_HOVER,
+                                     text_color=TEXT, corner_radius=10)
+        seg.set(self.reward_filter)
+        seg.pack(side="right", padx=10)
+        self.search_entry = ctk.CTkEntry(head, width=260, height=38, placeholder_text="Search game or reward",
+                                         fg_color=CARD_COLOR, border_color=BORDER_STRONG, corner_radius=10,
+                                         font=self.font_body, text_color=TEXT, placeholder_text_color=MUTED_TEXT)
+        if self.search_text:
+            self.search_entry.insert(0, self.search_text)
+        self.search_entry.bind("<KeyRelease>", lambda _e: self._queue_filter_apply())
+        self.search_entry.pack(side="right")
+
+        self._notice(page, "Accept each quest in Discord first (Discord → Quests → Accept). Discord only counts play "
+                           "time for quests you have accepted.")
+
+        table = self._card(page)
+        table.pack(fill="both", expand=True)
+        self._table_header(table, ["Game", "Reward", "Time", "Expires", "Action"])
+        self.table_body = ctk.CTkScrollableFrame(table, fg_color=CARD_COLOR, corner_radius=0,
+                                                 scrollbar_button_color=BORDER_STRONG,
+                                                 scrollbar_button_hover_color="#465166")
+        self.table_body.pack(fill="both", expand=True, padx=2, pady=(0, 8))
+        self._fill_table()
+
+    def _columns(self, frame):
+        for col, weight in enumerate((22, 18, 7, 9, 12)):
+            frame.grid_columnconfigure(col, weight=weight, uniform="cols")
+
+    def _table_header(self, table, names):
+        head = ctk.CTkFrame(table, fg_color="#12151C", corner_radius=0, height=38)
+        head.pack(fill="x", padx=1, pady=(1, 0))
+        self._columns(head)
+        for col, name in enumerate(names):
+            ctk.CTkLabel(head, text=name.upper(), font=self.font_label, text_color=MUTED_TEXT,
+                         anchor="e" if col == len(names) - 1 else "w").grid(
+                row=0, column=col, sticky="ew", padx=(18 if col == 0 else 8, 22 if col == len(names) - 1 else 8), pady=9)
+
+    def _set_reward_filter(self, value):
+        self.reward_filter = value
+        self._fill_table()
+
+    def _queue_filter_apply(self):
+        if self._filter_job:
+            self.after_cancel(self._filter_job)
+        self._filter_job = self.after(180, self._run_queued_filter)
+
+    def _run_queued_filter(self):
+        self._filter_job = None
+        if self.current_page == "available" and self.search_entry.winfo_exists():
+            self.search_text = self.search_entry.get()
+            self._fill_table()
+
+    def _filtered_infos(self):
+        cat = {"Orbs": "orbs", "Deco": "decoration", "Items": "game_item"}.get(self.reward_filter)
+        infos = [i for i in self._all_infos if not cat or i["reward_category"] == cat]
+        query = self.search_text.strip().lower()
+        if query:
+            infos = [i for i in infos if query in i.get("_search_text", "")]
+        return sorted(infos, key=lambda i: i.get("expires_at") or "9999")
+
+    def _fill_table(self):
+        if not hasattr(self, "table_body") or not self.table_body.winfo_exists():
+            return
+        for w in self.table_body.winfo_children():
+            w.destroy()
+        self._row_widgets = {}
+        infos = self._filtered_infos()
+        if not infos:
+            msg = "Loading active quests…" if self._loaded_at is None else "No game quests match this filter."
+            ctk.CTkLabel(self.table_body, text=msg, font=self.font_body, text_color=MUTED_TEXT).pack(pady=40)
+        for idx, info in enumerate(infos):
+            self._table_row(info, idx)
+        total = len(self._all_infos)
+        self.status.configure(text=f"{len(infos)} shown · {total} game quests you can build · "
+                                   f"{self._unsupported_count} video/other quests hidden (see Video quests)")
+
+    def _table_row(self, info, idx):
+        row = ctk.CTkFrame(self.table_body, fg_color=CARD_COLOR, corner_radius=0)
+        row.pack(fill="x")
+        if idx:
+            ctk.CTkFrame(row, fg_color=BORDER, height=1, corner_radius=0).grid(row=0, column=0, columnspan=5, sticky="ew")
+        self._columns(row)
+        game = ctk.CTkFrame(row, fg_color="transparent")
+        game.grid(row=1, column=0, sticky="ew", padx=(16, 8), pady=9)
+        self.game_icon(game, info, 38, CARD_COLOR).pack(side="left")
+        ctk.CTkLabel(game, text=info["app_name"], font=self.font_bold, text_color=TEXT, anchor="w").pack(
+            side="left", padx=(12, 0), fill="x", expand=True)
+
+        reward = ctk.CTkFrame(row, fg_color="transparent")
+        reward.grid(row=1, column=1, sticky="ew", padx=8)
+        self.reward_icon(reward, info, 40, CARD_COLOR).pack(side="left")
+        texts = ctk.CTkFrame(reward, fg_color="transparent")
+        texts.pack(side="left", padx=(10, 0), fill="x", expand=True)
+        name = info.get("reward_name") or "Reward"
+        if info.get("reward_category") == "decoration":
+            name = name.replace(" Avatar Decoration", "")
+        ctk.CTkLabel(texts, text=name, font=self.font_body, text_color=TEXT, anchor="w").pack(fill="x")
+        kind = info.get("reward_category")
+        if kind in REWARD_KIND_LABEL:
+            ctk.CTkLabel(texts, text=REWARD_KIND_LABEL[kind].upper(), font=self.font_label,
+                         text_color=REWARD_KIND_COLOR[kind], anchor="w").pack(fill="x")
+
+        ctk.CTkLabel(row, text=fmt_duration(info.get("target_seconds", 0)) if info.get("target_seconds") else "–",
+                     font=self.font_body, text_color=TEXT_DIM, anchor="w").grid(row=1, column=2, sticky="ew", padx=8)
+        exp, soon = expires_text(info)
+        ctk.CTkLabel(row, text=exp, font=self.font_bold if soon else self.font_body,
+                     text_color=AMBER if soon else TEXT_DIM, anchor="w").grid(row=1, column=3, sticky="ew", padx=8)
+        btn = ctk.CTkButton(row, text="", width=128, height=36, corner_radius=9, font=self.font_small_bold,
+                            command=lambda i=info: self.on_quest_action(i))
+        btn.grid(row=1, column=4, sticky="e", padx=(8, 18))
+        self._row_widgets[info["app_id"]] = btn
+        self._style_action(info, btn)
+
+    def _style_action(self, info, btn):
+        app_id = info["app_id"]
+        run = self._quest_run_state(info)
+        if app_id in self.sessions:
+            pct = self._session_percent(self.sessions[app_id])
+            btn.configure(text=f"Running {pct}%", state="disabled", fg_color="#2D2410", text_color_disabled=AMBER,
+                          border_width=0)
+        elif app_id in self.building:
+            btn.configure(text="Building…", state="disabled", fg_color=NAV_ACTIVE, text_color_disabled=TEXT_DIM,
+                          border_width=0)
+        elif run.get("completed"):
+            btn.configure(text="Completed", state="disabled", fg_color="#10261E", text_color_disabled=ACCENT_COLOR,
+                          border_width=0)
+        elif app_id in self.built_exes:
+            label = f"Resume {run.get('progress', 0)}%" if run.get("progress") else "Start"
+            btn.configure(text=label, state="normal", fg_color=ACCENT_COLOR, hover_color=ACCENT_HOVER,
+                          text_color=ACCENT_TEXT, border_width=0)
+        else:
+            btn.configure(text="Build & start", state="normal", fg_color=NAV_ACTIVE, hover_color="#283043",
+                          text_color=TEXT, border_width=1, border_color="#3A4254")
+
+    def _refresh_actions(self):
+        infos = {i["app_id"]: i for i in self._all_infos}
+        for app_id, btn in list(self._row_widgets.items()):
+            if btn.winfo_exists() and app_id in infos:
+                self._style_action(infos[app_id], btn)
+
+    # ----- sessions -----
+    def _session_grid(self, parent, columns=2):
+        grid = ctk.CTkFrame(parent, fg_color="transparent")
+        grid.pack(fill="x")
+        for c in range(columns):
+            grid.grid_columnconfigure(c, weight=1, uniform="s")
+        for idx, (app_id, sess) in enumerate(self.sessions.items()):
+            card = self._card(grid)
+            card.grid(row=idx // columns, column=idx % columns, sticky="ew",
+                      padx=(0, 8) if idx % columns == 0 else (8, 0), pady=(0, 12))
+            top = ctk.CTkFrame(card, fg_color="transparent")
+            top.pack(fill="x", padx=18, pady=(16, 10))
+            info = sess["info"]
+            self.game_icon(top, info, 52, CARD_COLOR).pack(side="left")
+            mid = ctk.CTkFrame(top, fg_color="transparent")
+            mid.pack(side="left", padx=14, fill="x", expand=True)
+            ctk.CTkLabel(mid, text=info["app_name"], font=ctk.CTkFont(family="Segoe UI Semibold", size=16),
+                         text_color=TEXT, anchor="w").pack(fill="x")
+            rw = ctk.CTkFrame(mid, fg_color="transparent")
+            rw.pack(fill="x", pady=(4, 0))
+            self.reward_icon(rw, info, 26, CARD_COLOR).pack(side="left")
+            ctk.CTkLabel(rw, text=info.get("reward_name") or "Reward", font=self.font_small, text_color="#C9D1DE",
+                         anchor="w").pack(side="left", padx=(8, 0))
+            ctk.CTkButton(top, text="Stop", width=70, height=36, corner_radius=9, fg_color="transparent",
+                          hover_color=NAV_HOVER, border_width=1, border_color="#3A4254", text_color=TEXT,
+                          font=self.font_small_bold, command=lambda a=app_id: self.stop_session(a)).pack(side="right")
+            bar = ctk.CTkProgressBar(card, height=8, corner_radius=4, progress_color=ACCENT_COLOR, fg_color="#262C3A")
+            bar.pack(fill="x", padx=18)
+            foot = ctk.CTkFrame(card, fg_color="transparent")
+            foot.pack(fill="x", padx=18, pady=(8, 14))
+            pct = ctk.CTkLabel(foot, text="", font=self.font_small_bold, text_color=ACCENT_COLOR)
+            pct.pack(side="left")
+            clock = ctk.CTkLabel(foot, text="", font=self.font_small, text_color=TEXT_DIM)
+            clock.pack(side="right")
+            self._session_widgets[app_id] = (bar, pct, clock)
+        self._update_session_widgets()
+
+    def _session_elapsed(self, sess):
+        return sess["prev"] + max(0, int(time.time() - sess["started"]))
+
+    def _session_percent(self, sess):
+        return self._progress_percent(self._session_elapsed(sess), int(sess["info"].get("target_seconds") or 0))
+
+    def _update_session_widgets(self):
+        for app_id, (bar, pct, clock) in list(self._session_widgets.items()):
+            sess = self.sessions.get(app_id)
+            if not sess or not bar.winfo_exists():
+                continue
+            target = int(sess["info"].get("target_seconds") or 0)
+            elapsed = min(self._session_elapsed(sess), target) if target else self._session_elapsed(sess)
+            p = self._session_percent(sess)
+            bar.set(p / 100)
+            pct.configure(text=f"{p}%")
+            clock.configure(text=f"{fmt_clock(elapsed)} / {fmt_clock(target)} · {fmt_clock(target - elapsed)} left"
+                            if target else fmt_clock(elapsed))
+
+    def _tick_sessions(self):
+        now = time.time()
+        finished = []
+        for app_id, sess in self.sessions.items():
+            elapsed = self._session_elapsed(sess)
+            if now - sess["saved"] >= 10:
+                sess["saved"] = now
+                self._record_quest_progress(sess["info"], elapsed)
+            if sess["proc"].poll() is not None:
+                finished.append(app_id)
+        for app_id in finished:
+            self._finish_session(app_id)
+        self._update_session_widgets()
+        if self.sessions:
+            self._refresh_actions()
+        self.after(1000, self._tick_sessions)
+
+    def on_quest_action(self, info):
+        app_id = info["app_id"]
+        if app_id in self.sessions or app_id in self.building or app_id == "No ID":
+            return
+        if not self._confirm_accept_quests(info):
+            return
+        if app_id in self.built_exes and os.path.exists(self.built_exes[app_id]):
+            self._start_session(info)
+            return
+        self.built_exes.pop(app_id, None)
+        self.building.add(app_id)
+        self._refresh_actions()
+        threading.Thread(target=self._build_and_start, args=(info,), daemon=True).start()
+
+    def _build_and_start(self, info):
+        app_id = info["app_id"]
+        with self._build_lock:
+            exe_path = find_existing_spoofer_exe(app_id)
+            if not exe_path:
+                self.set_status(f"Building {info['app_name']}… this takes about 30 seconds.")
+                exe_path = create_spoofer_exe(
+                    app_id=app_id, app_name=info["app_name"], quest_id=info["quest_id"],
+                    target_seconds=info["target_seconds"], primary_color=info["primary_color"],
+                    secondary_color=info["secondary_color"], quest_name=info["quest_name"],
+                    hero_asset=info.get("hero_asset"), progress_callback=self.set_status)
+
+        def done():
+            self.building.discard(app_id)
+            if exe_path:
+                self.built_exes[app_id] = exe_path
+                self._record_quest_build(info, exe_path)
+                self._start_session(info)
+            else:
+                self.status.configure(text=f"Build failed for {info['app_name']} – see build.log next to QuestPhantom.")
+                self._refresh_actions()
+        self.run_on_ui(done)
+
+    def _start_session(self, info):
+        app_id = info["app_id"]
+        exe_path = self.built_exes[app_id]
+        previous = self._resume_elapsed(info)
+        try:
+            proc = subprocess.Popen([exe_path, "--initial-elapsed", str(previous)], cwd=os.path.dirname(exe_path) or None)
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not start:\n{e}")
+            return
+        self.sessions[app_id] = {"proc": proc, "info": info, "started": time.time(), "prev": previous,
+                                 "exe": exe_path, "saved": time.time()}
+        if self.current_page in ("available", "running"):
+            self.show_page(self.current_page)
+        else:
+            self._refresh_nav()
+        self.status.configure(text=f"Started {info['app_name']}. Keep the activity window open until it reaches 100%.")
+
+    def _kill_tree(self, proc):
+        if proc.poll() is not None:
+            return
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception:
+            proc.kill()
+
+    def stop_session(self, app_id):
+        sess = self.sessions.get(app_id)
+        if sess:
+            self._kill_tree(sess["proc"])
+
+    def _finish_session(self, app_id):
+        sess = self.sessions.pop(app_id)
+        info = sess["info"]
+        elapsed = self._session_elapsed(sess)
+        target = int(info.get("target_seconds") or 0)
+        completed = target <= 0 or elapsed >= max(1, target - 2)
+        self._record_quest_progress(info, elapsed, completed=completed)
+        if completed:
+            msg = f"{info['app_name']} completed – claim your reward in Discord."
+            if not self.keep_exe_var.get():
+                self.after(30000, lambda: self._cleanup_build(app_id, sess["exe"]))
+        else:
+            msg = f"{info['app_name']} stopped at {self._progress_percent(elapsed, target)}%. Progress is saved."
+        if self.current_page in ("available", "running", "completed", "stats"):
+            self.show_page(self.current_page)
+        else:
+            self._refresh_nav()
+        self.status.configure(text=msg)
+
+    def _cleanup_build(self, app_id, exe_path):
+        if app_id in self.sessions:
+            return
+        cleanup_spoofer_exe(exe_path, app_id)
+        self.built_exes.pop(app_id, None)
+        self._clear_quest_build(app_id)
+        self._refresh_actions()
+
+    def _page_running(self):
+        self._page_header(self.page_host, "Running", "Activity windows QuestPhantom started")
+        if not self.sessions:
+            self._empty(self.page_host, "Nothing running. Pick a quest under Available and press Build & start.")
+            return
+        self._session_grid(self.page_host, columns=2)
+
+    # ----- completed -----
+    def _completed_runs(self):
+        runs = [r for r in self.settings.get("quest_runs", {}).values() if r.get("completed")]
+        return sorted(runs, key=lambda r: r.get("completed_at", ""), reverse=True)
+
+    def _page_completed(self):
+        self._page_header(self.page_host, "Completed", "Remember to claim each reward in Discord")
+        runs = self._completed_runs()
+        if not runs:
+            self._empty(self.page_host, "No completed quests yet.")
+            return
+        table = self._card(self.page_host)
+        table.pack(fill="both", expand=True)
+        self._table_header(table, ["Game", "Reward", "Time", "Completed", ""])
+        body = ctk.CTkScrollableFrame(table, fg_color=CARD_COLOR, corner_radius=0,
+                                      scrollbar_button_color=BORDER_STRONG)
+        body.pack(fill="both", expand=True, padx=2, pady=(0, 8))
+        for idx, run in enumerate(runs):
+            info = {"app_name": run.get("app_name") or "Unknown", "game_tile": run.get("game_tile"),
+                    "quest_id": run.get("quest_id"), "reward_category": run.get("reward_category"),
+                    "reward_name": run.get("reward_name"), "reward_image_url": run.get("reward_image_url")}
+            row = ctk.CTkFrame(body, fg_color=CARD_COLOR, corner_radius=0)
+            row.pack(fill="x")
+            if idx:
+                ctk.CTkFrame(row, fg_color=BORDER, height=1, corner_radius=0).grid(row=0, column=0, columnspan=5, sticky="ew")
+            self._columns(row)
+            game = ctk.CTkFrame(row, fg_color="transparent")
+            game.grid(row=1, column=0, sticky="ew", padx=(16, 8), pady=9)
+            self.game_icon(game, info, 38, CARD_COLOR).pack(side="left")
+            ctk.CTkLabel(game, text=info["app_name"], font=self.font_bold, text_color=TEXT, anchor="w").pack(side="left", padx=(12, 0))
+            reward = ctk.CTkFrame(row, fg_color="transparent")
+            reward.grid(row=1, column=1, sticky="ew", padx=8)
+            self.reward_icon(reward, info, 40, CARD_COLOR).pack(side="left")
+            ctk.CTkLabel(reward, text=(info.get("reward_name") or "–").replace(" Avatar Decoration", ""),
+                         font=self.font_body, text_color=TEXT,
+                         anchor="w").pack(side="left", padx=(10, 0))
+            ctk.CTkLabel(row, text=fmt_duration(run.get("target_seconds") or run.get("elapsed_seconds") or 0),
+                         font=self.font_body, text_color=TEXT_DIM, anchor="w").grid(row=1, column=2, sticky="ew", padx=8)
+            when = parse_iso(run.get("completed_at"))
+            ctk.CTkLabel(row, text=when.astimezone().strftime("%b %d, %H:%M") if when else "–", font=self.font_body,
+                         text_color=TEXT_DIM, anchor="w").grid(row=1, column=3, sticky="ew", padx=8)
+
+    # ----- video quests -----
+    def _page_video(self):
+        page = self.page_host
+        self._page_header(page, "Video quests", "These can't be done with a game EXE")
+        self._notice(page, "Accept the video quests in Discord first (Discord → Quests → Accept). The script only "
+                           "completes quests you have accepted.")
+        guide = self._card(page)
+        guide.pack(fill="x", pady=(0, 16))
+        inner = ctk.CTkFrame(guide, fg_color="transparent")
+        inner.pack(fill="x", padx=20, pady=18)
+        left = ctk.CTkFrame(inner, fg_color="transparent")
+        left.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(left, text="Use the QuestPhantom script in the Discord desktop app", font=self.font_h2,
+                     text_color=TEXT, anchor="w").pack(fill="x")
+        steps = [
+            "Accept the video quests in Discord (Quests in the left sidebar).",
+            "Open the Discord desktop app and press Ctrl+Shift+I, then open the Console tab.",
+            "Click Copy script, paste it into the console and press Enter.",
+            "Keep Discord open until the console logs \"Quest completed!\", then press Mark done below.",
+        ]
+        for n, step in enumerate(steps, 1):
+            line = ctk.CTkFrame(left, fg_color="transparent")
+            line.pack(fill="x", pady=(8 if n == 1 else 4, 0))
+            ctk.CTkLabel(line, text=str(n), width=24, height=24, corner_radius=12, fg_color=NAV_ACTIVE,
+                         text_color=ACCENT_COLOR, font=self.font_small_bold).pack(side="left")
+            ctk.CTkLabel(line, text=step, font=self.font_body, text_color="#C9D1DE", anchor="w").pack(side="left", padx=(10, 0))
+        ctk.CTkLabel(left, text="Only paste the official QuestPhantom script: code pasted into Discord's console has full "
+                                "access to your account. If Ctrl+Shift+I does nothing, follow the QuestPhantom guide.",
+                     font=self.font_small, text_color=MUTED_TEXT, anchor="w", justify="left", wraplength=640).pack(fill="x", pady=(12, 0))
+        right = ctk.CTkFrame(inner, fg_color="transparent")
+        right.pack(side="right", anchor="n", padx=(20, 0))
+        ctk.CTkButton(right, text="Copy script", width=170, height=44, corner_radius=10, fg_color=ACCENT_COLOR,
+                      hover_color=ACCENT_HOVER, text_color=ACCENT_TEXT, font=self.font_bold,
+                      command=self.copy_script).pack()
+        ctk.CTkButton(right, text="Open guide", width=170, height=40, corner_radius=10, fg_color="transparent",
+                      hover_color=NAV_HOVER, border_width=1, border_color="#3A4254", text_color=TEXT,
+                      font=self.font_small_bold, command=lambda: webbrowser.open(QUESTPHANTOM_README_URL)).pack(pady=(10, 0))
+
+        table = self._card(page)
+        table.pack(fill="both", expand=True)
+        self._table_header(table, ["Quest", "Reward", "Time", "Expires", ""])
+        body = ctk.CTkScrollableFrame(table, fg_color=CARD_COLOR, corner_radius=0, scrollbar_button_color=BORDER_STRONG)
+        body.pack(fill="both", expand=True, padx=2, pady=(0, 8))
+        if not self._video_infos:
+            ctk.CTkLabel(body, text="No active video quests right now.", font=self.font_body,
+                         text_color=MUTED_TEXT).pack(pady=30)
+        for idx, info in enumerate(sorted(self._video_infos, key=lambda i: i.get("expires_at") or "9999")):
+            row = ctk.CTkFrame(body, fg_color=CARD_COLOR, corner_radius=0)
+            row.pack(fill="x")
+            if idx:
+                ctk.CTkFrame(row, fg_color=BORDER, height=1, corner_radius=0).grid(row=0, column=0, columnspan=5, sticky="ew")
+            self._columns(row)
+            game = ctk.CTkFrame(row, fg_color="transparent")
+            game.grid(row=1, column=0, sticky="ew", padx=(16, 8), pady=9)
+            self.game_icon(game, info, 38, CARD_COLOR).pack(side="left")
+            ctk.CTkLabel(game, text=info.get("quest_name") or info["app_name"], font=self.font_bold, text_color=TEXT,
+                         anchor="w").pack(side="left", padx=(12, 0))
+            reward = ctk.CTkFrame(row, fg_color="transparent")
+            reward.grid(row=1, column=1, sticky="ew", padx=8)
+            self.reward_icon(reward, info, 40, CARD_COLOR).pack(side="left")
+            ctk.CTkLabel(reward, text=(info.get("reward_name") or "–").replace(" Avatar Decoration", ""),
+                         font=self.font_body, text_color=TEXT, anchor="w").pack(side="left", padx=(10, 0))
+            ctk.CTkLabel(row, text=fmt_duration(info.get("target_seconds", 0)) if info.get("target_seconds") else "–",
+                         font=self.font_body, text_color=TEXT_DIM, anchor="w").grid(row=1, column=2, sticky="ew", padx=8)
+            exp, soon = expires_text(info)
+            ctk.CTkLabel(row, text=exp, font=self.font_bold if soon else self.font_body,
+                         text_color=AMBER if soon else TEXT_DIM, anchor="w").grid(row=1, column=3, sticky="ew", padx=8)
+            # The script runs inside Discord, so QuestPhantom can't see when it finishes: let the user log it.
+            if self._quest_run_state(info).get("completed"):
+                ctk.CTkButton(row, text="Done", width=110, height=34, corner_radius=9, state="disabled",
+                              fg_color="#10261E", text_color_disabled=ACCENT_COLOR, font=self.font_small_bold).grid(
+                    row=1, column=4, sticky="e", padx=(8, 18))
+            else:
+                ctk.CTkButton(row, text="Mark done", width=110, height=34, corner_radius=9, fg_color=NAV_ACTIVE,
+                              hover_color="#283043", border_width=1, border_color="#3A4254", text_color=TEXT,
+                              font=self.font_small_bold, command=lambda i=info: self._mark_video_done(i)).grid(
+                    row=1, column=4, sticky="e", padx=(8, 18))
+
+    def _mark_video_done(self, info):
+        self._record_quest_progress(info, int(info.get("target_seconds") or 0), completed=True)
+        self.show_page("video")
+        self.status.configure(text=f"Marked \"{info.get('quest_name') or info['app_name']}\" as done. It now counts in Stats.")
+
+    def copy_script(self):
+        self.status.configure(text="Downloading the latest QuestPhantom script…")
+
+        def work():
+            try:
+                r = requests.get(QUESTPHANTOM_SCRIPT_URL, timeout=15)
+                r.raise_for_status()
+                script = r.text
+            except Exception as e:
+                self.set_status(f"Could not download the script ({e}). Open the guide and copy main.js manually.")
+                return
+
+            def apply():
+                self.clipboard_clear()
+                self.clipboard_append(script)
+                self.update()
+                self.status.configure(text=f"Script copied ({len(script.splitlines())} lines). "
+                                           "Paste it into the Console in the Discord desktop app.")
+            self.run_on_ui(apply)
+        threading.Thread(target=work, daemon=True).start()
+
+    # ----- stats -----
+    def _page_stats(self):
+        page = self.page_host
+        head = self._page_header(page, "Your stats")
+        seg = ctk.CTkSegmentedButton(head, values=["All time", "This month"], command=self._set_stats_range,
+                                     height=36, font=self.font_small_bold, fg_color=CARD_COLOR,
+                                     selected_color=NAV_ACTIVE, selected_hover_color=NAV_ACTIVE,
+                                     unselected_color=CARD_COLOR, unselected_hover_color=NAV_HOVER,
+                                     text_color=TEXT, corner_radius=10)
+        seg.set(self.stats_range)
+        seg.pack(side="right")
+
+        runs = self._completed_runs()
+        now = datetime.now(timezone.utc)
+        if self.stats_range == "This month":
+            runs = [r for r in runs if (d := parse_iso(r.get("completed_at"))) and d.year == now.year and d.month == now.month]
+        week_ago = now - timedelta(days=7)
+        orbs = sum(int(r.get("orb_quantity") or 0) for r in runs)
+        orbs_week = sum(int(r.get("orb_quantity") or 0) for r in runs
+                        if (d := parse_iso(r.get("completed_at"))) and d >= week_ago)
+        decos = [r for r in runs if r.get("reward_category") == "decoration"]
+        items = [r for r in runs if r.get("reward_category") == "game_item"]
+        seconds = sum(int(r.get("target_seconds") or r.get("elapsed_seconds") or 0) for r in runs)
+
+        tiles = ctk.CTkFrame(page, fg_color="transparent")
+        tiles.pack(fill="x", pady=(0, 14))
+        for c in range(4):
+            tiles.grid_columnconfigure(c, weight=1, uniform="t")
+        self._stat_tile(tiles, 0, orb_image((26, 26), CARD_COLOR), "Orbs earned", f"{orbs:,}",
+                        f"+{orbs_week:,} this week" if orbs_week else "Nothing this week", ACCENT_COLOR if orbs_week else MUTED_TEXT)
+        deco_tile = self._stat_tile(tiles, 1, symbol_image("decoration", (26, 26), CARD_COLOR), "Decorations", str(len(decos)), "")
+        thumbs = ctk.CTkFrame(deco_tile, fg_color="transparent")
+        thumbs.pack(anchor="w", padx=18, pady=(0, 16))
+        for r in decos[:6]:
+            self.reward_icon(thumbs, {"reward_category": "decoration", "reward_image_url": r.get("reward_image_url")},
+                             26, CARD_COLOR).pack(side="left", padx=(0, 4))
+        if not decos:
+            ctk.CTkLabel(thumbs, text="None yet", font=self.font_small, text_color=MUTED_TEXT).pack(anchor="w")
+        self._stat_tile(tiles, 2, symbol_image("game_item", (26, 26), CARD_COLOR), "In-game drops", str(len(items)),
+                        items[0].get("app_name", "") if items else "None yet", TEXT_DIM)
+        self._stat_tile(tiles, 3, line_icon("check", ACCENT_COLOR, 24), "Quests completed", str(len(runs)),
+                        f"{fmt_duration(seconds)} of play time spoofed" if seconds else "Start one under Available", TEXT_DIM)
+
+        lower = ctk.CTkFrame(page, fg_color="transparent")
+        lower.pack(fill="both", expand=True)
+        lower.grid_columnconfigure(0, weight=27, uniform="l")
+        lower.grid_columnconfigure(1, weight=20, uniform="l")
+        lower.grid_rowconfigure(0, weight=1)
+        self._weekly_chart(lower, runs)
+        right = ctk.CTkFrame(lower, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew", padx=(14, 0))
+        self._most_played(right, runs)
+        self._recent_rewards(right, runs)
+
+    def _set_stats_range(self, value):
+        self.stats_range = value
+        self.show_page("stats")
+
+    def _stat_tile(self, parent, col, image, label, value, sub, sub_color=TEXT_DIM):
+        tile = self._card(parent)
+        tile.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 7, 0 if col == 3 else 7))
+        top = ctk.CTkFrame(tile, fg_color="transparent")
+        top.pack(fill="x", padx=18, pady=(16, 4))
+        ctk.CTkLabel(top, text="", image=image, width=26, height=26).pack(side="left")
+        ctk.CTkLabel(top, text=label, font=self.font_small, text_color=TEXT_DIM).pack(side="left", padx=(10, 0))
+        ctk.CTkLabel(tile, text=value, font=self.font_big, text_color=TEXT, anchor="w").pack(fill="x", padx=18)
+        if sub:
+            ctk.CTkLabel(tile, text=sub, font=self.font_small, text_color=sub_color, anchor="w").pack(fill="x", padx=18, pady=(0, 16))
+        return tile
+
+    def _weekly_chart(self, parent, runs):
+        card = self._card(parent)
+        card.grid(row=0, column=0, sticky="nsew")
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.pack(fill="x", padx=20, pady=(18, 0))
+        ctk.CTkLabel(head, text="Quests per week", font=self.font_h2, text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(head, text="Last 8 weeks", font=self.font_small, text_color=MUTED_TEXT).pack(side="right")
+        today = datetime.now().astimezone().date()
+        monday = today - timedelta(days=today.weekday())
+        weeks = [monday - timedelta(weeks=7 - i) for i in range(8)]
+        counts = [0] * 8
+        for r in runs:
+            d = parse_iso(r.get("completed_at"))
+            if not d:
+                continue
+            day = d.astimezone().date()
+            for i, start in enumerate(weeks):
+                if start <= day < start + timedelta(days=7):
+                    counts[i] += 1
+        peak = max(counts) or 1
+        chart = ctk.CTkFrame(card, fg_color="transparent")
+        chart.pack(fill="both", expand=True, padx=20, pady=(12, 18))
+        for i, (start, n) in enumerate(zip(weeks, counts)):
+            chart.grid_columnconfigure(i, weight=1, uniform="w")
+            chart.grid_rowconfigure(0, weight=1)
+            col = ctk.CTkFrame(chart, fg_color="transparent")
+            col.grid(row=0, column=i, sticky="nsew", padx=6)
+            spacer = ctk.CTkFrame(col, fg_color="transparent")
+            spacer.pack(fill="both", expand=True)
+            ctk.CTkLabel(col, text=str(n), font=self.font_small_bold, text_color="#C9D1DE").pack()
+            ctk.CTkFrame(col, fg_color=ACCENT_COLOR if i == 7 else "#3B4A6B", corner_radius=5,
+                         height=max(4, int(190 * n / peak))).pack(fill="x", pady=(4, 0))
+            ctk.CTkLabel(col, text=start.strftime("%b %d"), font=self.font_small, text_color=MUTED_TEXT).pack(pady=(6, 0))
+
+    def _most_played(self, parent, runs):
+        card = self._card(parent)
+        card.pack(fill="x")
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=18, pady=16)
+        counts = Counter(r.get("app_name") for r in runs if r.get("app_name"))
+        if not counts:
+            ctk.CTkLabel(inner, text="MOST PLAYED GAME", font=self.font_label, text_color=MUTED_TEXT, anchor="w").pack(fill="x")
+            ctk.CTkLabel(inner, text="No quests completed yet", font=self.font_body, text_color=TEXT_DIM, anchor="w").pack(fill="x")
+            return
+        name, n = counts.most_common(1)[0]
+        game_runs = [r for r in runs if r.get("app_name") == name]
+        tile_run = next((r for r in game_runs if r.get("game_tile")), game_runs[0])
+        self.game_icon(inner, {"app_name": name, "game_tile": tile_run.get("game_tile"),
+                               "quest_id": tile_run.get("quest_id")}, 60, CARD_COLOR).pack(side="left")
+        texts = ctk.CTkFrame(inner, fg_color="transparent")
+        texts.pack(side="left", padx=16, fill="x", expand=True)
+        ctk.CTkLabel(texts, text="MOST PLAYED GAME", font=self.font_label, text_color=MUTED_TEXT, anchor="w").pack(fill="x")
+        ctk.CTkLabel(texts, text=name, font=ctk.CTkFont(family="Segoe UI Semibold", size=19), text_color=TEXT, anchor="w").pack(fill="x")
+        secs = sum(int(r.get("target_seconds") or r.get("elapsed_seconds") or 0) for r in game_runs)
+        orbs = sum(int(r.get("orb_quantity") or 0) for r in game_runs)
+        parts = [f"{n} quest" + ("s" if n != 1 else ""), fmt_duration(secs)] + ([f"{orbs:,} Orbs"] if orbs else [])
+        ctk.CTkLabel(texts, text=" · ".join(parts), font=self.font_small, text_color=TEXT_DIM, anchor="w").pack(fill="x")
+
+    def _recent_rewards(self, parent, runs):
+        card = self._card(parent)
+        card.pack(fill="both", expand=True, pady=(14, 0))
+        ctk.CTkLabel(card, text="Recent rewards", font=self.font_h2, text_color=TEXT, anchor="w").pack(fill="x", padx=18, pady=(16, 6))
+        if not runs:
+            ctk.CTkLabel(card, text="Completed quests show up here.", font=self.font_small, text_color=MUTED_TEXT,
+                         anchor="w").pack(fill="x", padx=18)
+        for r in runs[:5]:
+            line = ctk.CTkFrame(card, fg_color="transparent")
+            line.pack(fill="x", padx=18, pady=5)
+            self.reward_icon(line, {"reward_category": r.get("reward_category"), "reward_image_url": r.get("reward_image_url")},
+                             38, CARD_COLOR).pack(side="left")
+            texts = ctk.CTkFrame(line, fg_color="transparent")
+            texts.pack(side="left", padx=12, fill="x", expand=True)
+            ctk.CTkLabel(texts, text=(r.get("reward_name") or "Reward").replace(" Avatar Decoration", ""),
+                         font=self.font_bold, text_color=TEXT, anchor="w").pack(fill="x")
+            ctk.CTkLabel(texts, text=r.get("app_name") or "", font=self.font_small, text_color=MUTED_TEXT, anchor="w").pack(fill="x")
+            d = parse_iso(r.get("completed_at"))
+            ctk.CTkLabel(line, text=d.astimezone().strftime("%b %d") if d else "", font=self.font_small,
+                         text_color=MUTED_TEXT).pack(side="right")
+
+    # ----- help & settings -----
+    def _section(self, parent, title, body):
+        box = self._card(parent)
+        box.pack(fill="x", pady=6)
+        ctk.CTkLabel(box, text=title, font=self.font_bold, text_color=TEXT, anchor="w").pack(fill="x", padx=18, pady=(14, 2))
+        ctk.CTkLabel(box, text=body, font=self.font_body, text_color=TEXT_DIM, anchor="w", justify="left",
+                     wraplength=820).pack(fill="x", padx=18, pady=(0, 14))
+        return box
+
+    def _page_help(self):
+        page = ctk.CTkScrollableFrame(self.page_host, fg_color=BG_COLOR, scrollbar_button_color=BORDER_STRONG)
+        page.pack(fill="both", expand=True)
+        self._page_header(page, "How it works")
+        self._section(page, "1. Accept the quest in Discord",
+                      "Open Discord, go to Quests in the left sidebar and click Accept on the quest you want.")
+        self._section(page, "2. Build & start",
+                      "Under Available, press Build & start. QuestPhantom builds a small Windows app named like the game's "
+                      "executable (as Discord knows it) and starts it. Discord sees the game running and counts play time.")
+        self._section(page, "3. Keep it open",
+                      "Keep the activity window open until it reaches 100%. Progress is tracked under Running and saved, so a "
+                      "stopped quest resumes where it left off. Then claim the reward in Discord.")
+        self._section(page, "Which quests are listed",
+                      "Available only lists quests that need play time on desktop (PLAY_ON_DESKTOP / STREAM_ON_DESKTOP) for "
+                      "games Discord can detect. Video quests can't be done with an EXE: see Video quests for the console script.")
+        self._section(page, "Generated files",
+                      f"Builds are stored in {questphantom_root_dir()}\\<app_id>\\ and removed 30 seconds after a completed "
+                      "session unless Keep EXE is on (Settings).")
+        self._section(page, "Risk",
+                      "Automating quests breaks Discord's Terms of Service. Discord has suspended quest access for accounts it "
+                      "caught. Use at your own risk.")
+
+    def _page_settings(self):
+        page = self.page_host
+        self._page_header(page, "Settings")
+        box = self._card(page)
+        box.pack(fill="x", pady=6)
+        ctk.CTkSwitch(box, text="Keep EXE after a completed session", variable=self.keep_exe_var,
+                      command=self._save_runtime_settings, progress_color=ACCENT_COLOR, font=self.font_bold,
+                      text_color=TEXT).pack(anchor="w", padx=18, pady=(16, 4))
+        ctk.CTkLabel(box, text="Off: the generated EXE is deleted 30 seconds after the quest completes. On: it stays and "
+                               "the next start skips the build.", font=self.font_body, text_color=TEXT_DIM, anchor="w",
+                     justify="left", wraplength=820).pack(fill="x", padx=18, pady=(0, 16))
+        folders = self._section(page, "Folders", f"Builds and settings: {questphantom_root_dir()}")
+        row = ctk.CTkFrame(folders, fg_color="transparent")
+        row.pack(fill="x", padx=18, pady=(0, 16))
+        for text, cmd in (("Open AppData folder", self.open_appdata), ("Open build folder", self.open_dist)):
+            ctk.CTkButton(row, text=text, height=38, corner_radius=9, fg_color=NAV_ACTIVE, hover_color="#283043",
+                          text_color=TEXT, font=self.font_small_bold, command=cmd).pack(side="left", padx=(0, 10))
+        self._section(page, "Saved data", "Window size, Keep EXE, builds and your completed quests (used for Stats) are "
+                                          "stored in settings.json in the folder above.")
+
+    # ---------- dialogs ----------
+    def _dialog(self, title, heading, body, ok_text, cancel_text="Cancel"):
+        result = {"ok": False}
+        win = ctk.CTkToplevel(self)
+        win.title(title)
+        self._center_modal(win, 520, 300)
+        win.resizable(False, False)
+        win.configure(fg_color=BG_COLOR)
+        win.transient(self)
+        win.grab_set()
+        panel = self._card(win)
+        panel.pack(fill="both", expand=True, padx=16, pady=16)
+        ctk.CTkLabel(panel, text=heading, font=self.font_h2, text_color=TEXT, anchor="w").pack(fill="x", padx=22, pady=(20, 8))
+        ctk.CTkLabel(panel, text=body, font=self.font_body, text_color=TEXT_DIM, anchor="w", justify="left",
+                     wraplength=440).pack(fill="x", padx=22)
+        buttons = ctk.CTkFrame(panel, fg_color="transparent")
+        buttons.pack(side="bottom", fill="x", padx=22, pady=20)
+
+        def close(ok):
+            result["ok"] = ok
+            win.destroy()
+        ctk.CTkButton(buttons, text=ok_text, height=40, corner_radius=10, fg_color=ACCENT_COLOR, hover_color=ACCENT_HOVER,
+                      text_color=ACCENT_TEXT, font=self.font_bold, command=lambda: close(True)).pack(side="right")
+        ctk.CTkButton(buttons, text=cancel_text, width=100, height=40, corner_radius=10, fg_color="transparent",
+                      hover_color=NAV_HOVER, border_width=1, border_color="#3A4254", text_color=TEXT,
+                      font=self.font_small_bold, command=lambda: close(False)).pack(side="right", padx=(0, 10))
+        win.protocol("WM_DELETE_WINDOW", lambda: close(False))
+        self.wait_window(win)
+        return result["ok"]
+
+    def _confirm_accept_quests(self, info):
+        return self._dialog("Accept quest first", f"Accepted {info['app_name']} in Discord?",
+                            "Open Discord → Quests and click Accept on this quest first. Otherwise the play time "
+                            "QuestPhantom generates isn't counted.", "Yes, start")
+
+    def _center_modal(self, win, width, height):
+        self.update_idletasks()
+        x = self.winfo_x() + max(0, (self.winfo_width() - width) // 2)
+        y = self.winfo_y() + max(0, (self.winfo_height() - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+
+    # ---------- persistence ----------
     def _apply_window_icon(self):
         try:
             if os.path.exists(ICON_PATH):
@@ -996,166 +1829,6 @@ class QuestSpooferApp(ctk.CTk):
                 self.iconphoto(True, self._window_icon)
         except Exception:
             pass
-
-    def show_wiki(self):
-        appdata_root = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "QuestPhantom")
-        win = ctk.CTkToplevel(self)
-        win.title("QuestPhantom Wiki")
-        self._center_modal(win, 620, 560)
-        win.resizable(False, False)
-        win.configure(fg_color=BG_COLOR)
-        win.transient(self)
-        win.grab_set()
-
-        panel = ctk.CTkFrame(win, fg_color=PANEL_COLOR, corner_radius=8)
-        panel.pack(fill="both", expand=True, padx=18, pady=18)
-
-        ctk.CTkLabel(
-            panel,
-            text="Wiki",
-            font=ctk.CTkFont(size=24, weight="bold"),
-            anchor="w"
-        ).pack(anchor="w", padx=20, pady=(18, 8))
-
-        self._popup_section(
-            panel,
-            "Supported quests",
-            "Desktop play/activity quests are listed. Video, mobile/phone, and unknown task types are hidden because they cannot be represented by a local Windows desktop activity."
-        )
-        self._popup_section(
-            panel,
-            "Generated files",
-            f"Temporary spoofing EXEs are built under {appdata_root}\\<app_id>\\. Existing builds are reused when build.json or an EXE is found."
-        )
-        self._popup_section(
-            panel,
-            "Completion tracking",
-            "QuestPhantom records completed quests in settings.json when the activity window runs for the required time. Completed cards show 100% on later launches."
-        )
-        self._popup_section(
-            panel,
-            "Workflow",
-            "Accept the quest in Discord first, then build and start it here. When Keep EXE is off, the spoofing EXE is removed after completion."
-        )
-
-        ctk.CTkButton(
-            panel,
-            text="Close",
-            width=110,
-            height=36,
-            fg_color=ACCENT_COLOR,
-            hover_color="#4fd0a1",
-            text_color="#0b0f14",
-            command=win.destroy
-        ).pack(anchor="e", padx=20, pady=(0, 18))
-
-    def show_settings(self):
-        win = ctk.CTkToplevel(self)
-        win.title("QuestPhantom Settings")
-        self._center_modal(win, 560, 500)
-        win.resizable(False, False)
-        win.configure(fg_color=BG_COLOR)
-        win.transient(self)
-        win.grab_set()
-
-        panel = ctk.CTkFrame(win, fg_color=PANEL_COLOR, corner_radius=8)
-        panel.pack(fill="both", expand=True, padx=18, pady=18)
-
-        ctk.CTkLabel(
-            panel,
-            text="Settings",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            anchor="w"
-        ).pack(anchor="w", padx=18, pady=(16, 4))
-        ctk.CTkLabel(
-            panel,
-            text="QuestPhantom stores temporary spoofing EXEs and build metadata under %APPDATA%\\QuestPhantom.",
-            text_color=MUTED_TEXT,
-            wraplength=500,
-            justify="left",
-            anchor="w"
-        ).pack(anchor="w", padx=18, pady=(0, 14))
-        self._popup_section(
-            panel,
-            "Saved preferences",
-            "Window size, Keep EXE, and completed quest history are stored in %APPDATA%\\QuestPhantom\\settings.json."
-        )
-
-        ctk.CTkButton(
-            panel,
-            text="Open dist folder",
-            height=42,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color="#2f3544",
-            hover_color="#3c4658",
-            command=self.open_dist
-        ).pack(fill="x", padx=18, pady=5)
-        ctk.CTkButton(
-            panel,
-            text="Open appdata folder",
-            height=42,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color="#2f3544",
-            hover_color="#3c4658",
-            command=self.open_appdata
-        ).pack(fill="x", padx=18, pady=5)
-
-        toggle_row = ctk.CTkFrame(panel, fg_color="#11151d", corner_radius=8)
-        toggle_row.pack(fill="x", padx=18, pady=(16, 8))
-        ctk.CTkSwitch(
-            toggle_row,
-            text="Keep EXE after session",
-            variable=self.keep_exe_var,
-            command=self._save_runtime_settings,
-            progress_color=ACCENT_COLOR
-        ).pack(anchor="w", padx=14, pady=(12, 4))
-        ctk.CTkLabel(
-            toggle_row,
-            text="Off: the generated spoofing EXE is deleted after the quest activity window completes and closes. On: the EXE stays for reuse.",
-            text_color=MUTED_TEXT,
-            wraplength=470,
-            justify="left",
-            anchor="w"
-        ).pack(anchor="w", padx=14, pady=(0, 12))
-
-        ctk.CTkButton(
-            panel,
-            text="Close",
-            width=110,
-            height=36,
-            fg_color=ACCENT_COLOR,
-            hover_color="#4fd0a1",
-            text_color="#0b0f14",
-            command=win.destroy
-        ).pack(anchor="e", padx=18, pady=(10, 16))
-
-    def _popup_section(self, parent, title, body):
-        section = ctk.CTkFrame(parent, fg_color="#11151d", corner_radius=8)
-        section.pack(fill="x", padx=18, pady=6)
-        ctk.CTkLabel(
-            section,
-            text=title,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            anchor="w"
-        ).pack(anchor="w", padx=14, pady=(10, 2))
-        ctk.CTkLabel(
-            section,
-            text=body,
-            text_color=MUTED_TEXT,
-            wraplength=530,
-            justify="left",
-            anchor="w"
-        ).pack(anchor="w", padx=14, pady=(0, 10))
-
-    def _center_modal(self, win, width, height):
-        self.update_idletasks()
-        root_x = self.winfo_x()
-        root_y = self.winfo_y()
-        root_w = max(1, self.winfo_width())
-        root_h = max(1, self.winfo_height())
-        x = root_x + max(0, (root_w - width) // 2)
-        y = root_y + max(0, (root_h - height) // 2)
-        win.geometry(f"{width}x{height}+{x}+{y}")
 
     def _save_runtime_settings(self):
         self.settings["window_geometry"] = self.geometry()
@@ -1172,8 +1845,7 @@ class QuestSpooferApp(ctk.CTk):
         return self.settings.get("quest_builds", {}).get(str(info.get("app_id")), {})
 
     def _record_quest_build(self, info, exe_path):
-        builds = self.settings.setdefault("quest_builds", {})
-        builds[str(info.get("app_id"))] = {
+        self.settings.setdefault("quest_builds", {})[str(info.get("app_id"))] = {
             "app_id": info.get("app_id"),
             "app_name": info.get("app_name"),
             "quest_id": info.get("quest_id"),
@@ -1196,47 +1868,73 @@ class QuestSpooferApp(ctk.CTk):
         existing.update({
             "app_id": info.get("app_id"),
             "app_name": info.get("app_name"),
+            "quest_id": info.get("quest_id"),
             "quest_name": info.get("quest_name"),
-            "completed": bool(completed),
+            "reward_name": info.get("reward_name"),
+            "reward_category": info.get("reward_category"),
+            "orb_quantity": info.get("orb_quantity", 0),
+            "reward_image_url": reward_image_url(info),
+            "game_tile": info.get("game_tile"),
+            "target_seconds": target,
+            "completed": bool(completed) or bool(existing.get("completed")),
             "progress": progress,
             "elapsed_seconds": int(elapsed_seconds),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         })
-        if completed:
+        if completed and not existing.get("completed_at"):
             existing["completed_at"] = datetime.now(timezone.utc).isoformat()
         runs[self._quest_run_key(info)] = existing
         save_settings(self.settings)
 
-    def _record_quest_completed(self, info, elapsed_seconds):
-        self._record_quest_progress(info, elapsed_seconds, completed=True)
+    def _resume_elapsed(self, info):
+        run_state = self._quest_run_state(info)
+        if run_state.get("completed"):
+            return 0
+        return max(0, int(run_state.get("elapsed_seconds", 0) or 0))
+
+    def _progress_percent(self, elapsed, target):
+        if target <= 0:
+            return 100
+        return max(0, min(100, int((elapsed / target) * 100)))
 
     def _on_close(self):
+        if self.sessions:
+            n = len(self.sessions)
+            if not self._dialog("Quit QuestPhantom", f"Stop {n} running session{'s' if n > 1 else ''}?",
+                                "Quitting closes the activity windows QuestPhantom started. Progress so far is saved and "
+                                "resumes next time.", "Stop & quit"):
+                return
+            for app_id, sess in list(self.sessions.items()):
+                self._record_quest_progress(sess["info"], self._session_elapsed(sess))
+                self._kill_tree(sess["proc"])
         self._save_runtime_settings()
+        self._image_pool.shutdown(wait=False, cancel_futures=True)
         self.destroy()
 
+    # ---------- loading ----------
     def load_quests(self):
-        for w in self.scroll_frame.winfo_children():
-            w.destroy()
-        self.cards = []
-        self._card_cache = {}
-        self._empty_state = None
-        self.status.configure(text="Loading active quests...")
+        self.status.configure(text="Loading active quests…")
         threading.Thread(target=self._load, daemon=True).start()
 
     def _load(self):
         quests = get_active_quests()
-        self.after(0, self._fill, quests)
+        _load_detectable()
+        self.run_on_ui(lambda: self._fill(quests))
 
     def _fill(self, quests):
-        seen = set()
-        unique = []
+        seen, video_seen = set(), set()
+        unique, videos = [], []
         unsupported_count = 0
         for q in quests:
             info = extract_quest_info(q)
             if is_internal_test_quest(info):
                 continue
+            key = (info["app_id"], info["reward_name"], info["target_seconds"]) if info["app_id"] != "No ID" else info["quest_id"]
             if info.get("quest_support") != "supported":
                 unsupported_count += 1
+                if info.get("quest_support") == "video" and key not in video_seen:
+                    video_seen.add(key)
+                    videos.append(info)
                 continue
             info["_search_text"] = " ".join([
                 info.get("app_name", ""),
@@ -1244,24 +1942,19 @@ class QuestSpooferApp(ctk.CTk):
                 info.get("reward_name", ""),
             ]).lower()
             # Language/region variants of one quest share app, reward and target but not the hero image path.
-            key = (info["app_id"], info["reward_name"], info["target_seconds"]) if info["app_id"] != "No ID" else info["quest_id"]
             if key not in seen:
                 seen.add(key)
                 unique.append(info)
         self._all_infos = unique
+        self._video_infos = videos
         self._total_raw = len(quests)
         self._unsupported_count = unsupported_count
+        self._loaded_at = time.time()
         self._detect_existing_builds()
-        self._apply_filter(self.active_filter)
-
-    def _queue_filter_apply(self):
-        if self._filter_job:
-            self.after_cancel(self._filter_job)
-        self._filter_job = self.after(180, self._run_queued_filter)
-
-    def _run_queued_filter(self):
-        self._filter_job = None
-        self._apply_filter(self.active_filter)
+        self._update_sources_label()
+        if not quests:
+            self.status.configure(text="Could not load quests. Check your connection and press refresh.")
+        self.show_page(self.current_page)
 
     def _detect_existing_builds(self):
         for info in self._all_infos:
@@ -1271,337 +1964,16 @@ class QuestSpooferApp(ctk.CTk):
                 exe_path = find_existing_spoofer_exe(info["app_id"])
             if exe_path:
                 self.built_exes[info["app_id"]] = exe_path
-                info["existing_exe_path"] = exe_path
                 self._record_quest_build(info, exe_path)
-
-    def _apply_filter(self, fid):
-        self.active_filter = fid
-        for k, btn in self._filter_btns.items():
-            active = k == fid
-            btn.configure(
-                fg_color=ACCENT_COLOR if active else "#171a22",
-                text_color="#0b0f14" if active else "#d9e1ee",
-                border_color=ACCENT_COLOR if active else "#303847"
-            )
-        if self._empty_state:
-            self._empty_state.grid_forget()
-        for card in self.cards:
-            card.grid_forget()
-        self.cards = []
-        infos = self._all_infos if fid == "all" else [
-            i for i in self._all_infos if i["reward_category"] == fid
-        ]
-        query = self.search_var.get().strip().lower() if hasattr(self, "search_var") else ""
-        if query:
-            infos = [
-                i for i in infos
-                if query in i.get("_search_text", "")
-            ]
-        cols = self._grid_columns()
-        self._last_cols = cols
-        if not infos:
-            self._show_empty_state()
-        for i, info in enumerate(infos):
-            card = self._get_card(info)
-            self.cards.append(card)
-        self._layout_cards(cols)
-        total = getattr(self, "_total_raw", len(self._all_infos))
-        hidden = getattr(self, "_unsupported_count", 0)
-        self.status.configure(
-            text=f"{len(infos)} shown | {len(self._all_infos)} supported | {hidden} unsupported hidden | {total} total"
-        )
-
-    def _get_card(self, info):
-        key = self._card_key(info)
-        if key not in self._card_cache:
-            self._card_cache[key] = QuestCard(self.scroll_frame, info)
-            run_state = self._quest_run_state(info)
-            if run_state.get("completed"):
-                self._card_cache[key].set_status("Completed 100%", "#6ee7b7")
-            elif run_state.get("progress", 0) > 0:
-                self._card_cache[key].set_status(f"Progress {run_state.get('progress')}%", "#f8d66d")
-            elif info["app_id"] in self.built_exes:
-                self._card_cache[key].set_status("Built (existing)", "#a6e3a1")
-        return self._card_cache[key]
-
-    def _card_key(self, info):
-        return (
-            info.get("app_id"),
-            info.get("quest_id"),
-            info.get("hero_asset") or "",
-            info.get("reward_name") or "",
-        )
-
-    def _show_empty_state(self):
-        if self._empty_state is None:
-            self._empty_state = ctk.CTkFrame(self.scroll_frame, fg_color=PANEL_COLOR, corner_radius=8)
-            ctk.CTkLabel(
-                self._empty_state,
-                text="No quests match this filter",
-                width=360,
-                height=90,
-                text_color=MUTED_TEXT,
-                font=ctk.CTkFont(size=14)
-            ).pack(padx=18, pady=18)
-        self._empty_state.grid(row=0, column=0, padx=8, pady=12, sticky="nw")
-
-    def _layout_cards(self, cols=None):
-        cols = cols or self._grid_columns()
-        self._last_cols = cols
-        for i, card in enumerate(self.cards):
-            card.grid(row=i // cols, column=i % cols, padx=8, pady=8, sticky="nw")
-        self.after_idle(self._refresh_scroll_region)
-
-    def _refresh_scroll_region(self):
-        try:
-            self.scroll_frame._parent_canvas.configure(
-                scrollregion=self.scroll_frame._parent_canvas.bbox("all")
-            )
-        except Exception:
-            pass
-
-    def _grid_columns(self):
-        frame_width = self.scroll_frame.winfo_width()
-        if frame_width <= 1:
-            frame_width = self.winfo_width() - 64
-        cell_width = QuestCard.CARD_W + 18
-        return max(1, frame_width // cell_width)
-
-    def _queue_grid_reflow(self, _event=None):
-        if not self.cards:
-            return
-        cols = self._grid_columns()
-        if cols == self._last_cols:
-            self._pending_cols = None
-            return
-        self._pending_cols = cols
-        if self._resize_job is None:
-            self._resize_job = self.after(260, self._reflow_grid_if_needed)
-
-    def _reflow_grid_if_needed(self):
-        self._resize_job = None
-        cols = self._pending_cols or self._grid_columns()
-        self._pending_cols = None
-        if self.cards and cols != self._last_cols:
-            self._layout_cards(cols)
-
-    def build_selected(self):
-        selected = [c for c in self.cards if c.selected]
-        if not selected:
-            messagebox.showwarning("Selection", "Please select a quest!")
-            return
-        threading.Thread(target=self._build_thread, args=(selected,), daemon=True).start()
-
-    def _build_thread(self, cards):
-        for card in cards:
-            info = card.info
-            if info["app_id"] == "No ID":
-                continue
-            if info.get("quest_support") != "supported":
-                self.after(0, lambda n=info["app_name"]: self.status.configure(
-                    text=f"Skipped {n} — {info.get('quest_support')} quest not supported"))
-                continue
-            existing = find_existing_spoofer_exe(info["app_id"])
-            if existing:
-                self.built_exes[info["app_id"]] = existing
-                self._record_quest_build(info, existing)
-                card.set_status("Built (existing)", "#a6e3a1")
-                self.after(0, lambda n=info["app_name"]: self.status.configure(
-                    text=f"Existing build found: {n}"))
-                continue
-            self.after(0, lambda n=info["app_name"]: self.status.configure(text=f"Building: {n}"))
-            exe_path = create_spoofer_exe(
-                app_id=info["app_id"],
-                app_name=info["app_name"],
-                quest_id=info["quest_id"],
-                target_seconds=info["target_seconds"],
-                primary_color=info["primary_color"],
-                secondary_color=info["secondary_color"],
-                quest_name=info["quest_name"],
-                hero_asset=info.get("hero_asset"),
-                progress_callback=lambda m: self.after(0, lambda msg=m: self.status.configure(text=msg)),
-            )
-            if exe_path:
-                self.built_exes[info["app_id"]] = exe_path
-                self._record_quest_build(info, exe_path)
-                card.set_status("Built", "#a6e3a1")
-        self.after(0, lambda: self.status.configure(
-            text="Build complete. EXEs are stored in %APPDATA%\\QuestPhantom until started and closed."))
-
-    def start_selected(self):
-        selected = [
-            c for c in self._card_cache.values()
-            if c.selected and c.info["app_id"] in self.built_exes
-        ]
-        if not selected:
-            self.status.configure(text="No built quest selected.")
-            return
-        if not self._confirm_accept_quests(selected):
-            return
-        for card in selected:
-            app_id = card.info["app_id"]
-            try:
-                exe_path = self.built_exes[app_id]
-                previous_elapsed = self._resume_elapsed(card.info)
-                started_at = time.time()
-                proc = subprocess.Popen(
-                    [exe_path, "--initial-elapsed", str(previous_elapsed)],
-                    cwd=os.path.dirname(exe_path) or None
-                )
-                self.status.configure(text=f"Started {card.info['app_name']} from {exe_path}")
-                threading.Thread(
-                    target=self._cleanup_after_process,
-                    args=(proc, exe_path, app_id, card, card.info, started_at, previous_elapsed),
-                    daemon=True
-                ).start()
-                threading.Thread(
-                    target=self._track_running_progress,
-                    args=(proc, card, card.info, started_at, previous_elapsed),
-                    daemon=True
-                ).start()
-            except Exception as e:
-                messagebox.showerror("Error", f"Could not start:\n{e}")
-
-    def _resume_elapsed(self, info):
-        run_state = self._quest_run_state(info)
-        if run_state.get("completed"):
-            return 0
-        return max(0, int(run_state.get("elapsed_seconds", 0) or 0))
-
-    def _track_running_progress(self, proc, card, info, started_at, previous_elapsed):
-        target = int(info.get("target_seconds", 0) or 0)
-        last_progress = -1
-        while proc.poll() is None:
-            elapsed = previous_elapsed + max(0, int(time.time() - started_at))
-            progress = self._progress_percent(elapsed, target)
-            if progress != last_progress:
-                self._record_quest_progress(info, elapsed, completed=progress >= 100)
-                self.after(0, lambda p=progress: card.set_status(
-                    f"Progress {p}%" if p < 100 else "Completed 100%",
-                    "#f8d66d" if p < 100 else "#6ee7b7"
-                ))
-                last_progress = progress
-            if progress >= 100:
-                return
-            time.sleep(5)
-
-    def _cleanup_after_process(self, proc, exe_path, app_id, card, info, started_at, previous_elapsed):
-        try:
-            proc.wait()
-        except Exception:
-            pass
-        elapsed = previous_elapsed + max(0, int(time.time() - started_at))
-        target = int(info.get("target_seconds", 0) or 0)
-        completed = target <= 0 or elapsed >= max(1, target - 2)
-        if completed:
-            self._record_quest_completed(info, elapsed)
-        if self.keep_exe_var.get() or not completed:
-            status_text = "Completed 100% (kept)" if completed else f"Stopped at {self._progress_percent(elapsed, target)}%"
-            self.after(0, lambda t=status_text: card.set_status(t, "#6ee7b7" if completed else "#f8d66d"))
-            self.after(0, lambda: self.status.configure(
-                text=f"Session ended. Kept spoofing EXE in {os.path.dirname(exe_path)}"))
-            return
-        self.after(0, lambda: card.set_status("Completed 100% - cleanup in 30s", "#6ee7b7"))
-        self.after(0, lambda: self.status.configure(
-            text=f"Completed. Removing spoofing EXE from {os.path.dirname(exe_path)} in 30 seconds."))
-        time.sleep(30)
-        cleanup_spoofer_exe(exe_path)
-        self.built_exes.pop(app_id, None)
-        self._clear_quest_build(app_id)
-        status_text = "Completed 100%" if completed else f"Stopped at {self._progress_percent(elapsed, target)}%"
-        self.after(0, lambda t=status_text: card.set_status(t, "#6ee7b7" if completed else "#f8d66d"))
-        self.after(0, lambda: self.status.configure(
-            text=f"Session ended. Removed spoofing EXE from {os.path.dirname(exe_path)}"))
-
-    def _progress_percent(self, elapsed, target):
-        if target <= 0:
-            return 100
-        return max(0, min(100, int((elapsed / target) * 100)))
-
-    def _confirm_accept_quests(self, selected):
-        result = {"ok": False}
-        names = ", ".join(c.info["app_name"] for c in selected)
-
-        win = ctk.CTkToplevel(self)
-        win.title("Accept Quest First")
-        self._center_modal(win, 540, 420)
-        win.resizable(False, False)
-        win.configure(fg_color=BG_COLOR)
-        win.transient(self)
-        win.grab_set()
-
-        panel = ctk.CTkFrame(win, fg_color=PANEL_COLOR, corner_radius=8)
-        panel.pack(fill="both", expand=True, padx=18, pady=18)
-
-        ctk.CTkLabel(
-            panel,
-            text="Accept Quest in Discord First",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            anchor="w"
-        ).pack(anchor="w", padx=20, pady=(18, 6))
-        ctk.CTkLabel(
-            panel,
-            text=f"Before starting: {names}",
-            text_color=MUTED_TEXT,
-            wraplength=480,
-            justify="left",
-            anchor="w"
-        ).pack(anchor="w", padx=20, pady=(0, 14))
-
-        self._popup_section(
-            panel,
-            "Discord checklist",
-            "Open Discord, go to Quests in the left sidebar, find the selected quest, and click Accept before launching the local activity."
-        )
-        self._popup_section(
-            panel,
-            "What starts next",
-            "QuestPhantom launches the generated Windows EXE from %APPDATA%\\QuestPhantom and tracks the local activity timer until it completes or closes."
-        )
-
-        buttons = ctk.CTkFrame(panel, fg_color="transparent")
-        buttons.pack(fill="x", padx=20, pady=(12, 18))
-
-        def cancel():
-            result["ok"] = False
-            win.destroy()
-
-        def launch():
-            result["ok"] = True
-            win.destroy()
-
-        ctk.CTkButton(
-            buttons,
-            text="Cancel",
-            width=110,
-            height=36,
-            fg_color="#2f3544",
-            hover_color="#3c4658",
-            command=cancel
-        ).pack(side="right", padx=(8, 0))
-        ctk.CTkButton(
-            buttons,
-            text="Launch Activity",
-            width=150,
-            height=36,
-            fg_color=ACCENT_COLOR,
-            hover_color="#4fd0a1",
-            text_color="#0b0f14",
-            command=launch
-        ).pack(side="right")
-
-        win.protocol("WM_DELETE_WINDOW", cancel)
-        self.wait_window(win)
-        return result["ok"]
 
     def open_dist(self):
         if os.path.exists("dist"):
             webbrowser.open(os.path.abspath("dist"))
         else:
-            messagebox.showinfo("Info", "dist folder does not exist yet.")
+            messagebox.showinfo("Info", "The build folder does not exist yet.")
 
     def open_appdata(self):
-        path = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "QuestPhantom")
+        path = questphantom_root_dir()
         os.makedirs(path, exist_ok=True)
         webbrowser.open(path)
 
